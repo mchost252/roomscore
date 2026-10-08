@@ -4,14 +4,14 @@
     "slug": "roomscore-mobile",
     "version": "1.0.0",
     "orientation": "portrait",
-    "icon": "./assets/icon.png",
+    "icon": "./assets/krios new logo with no background.png",
     "userInterfaceStyle": "automatic",
     "scheme": "krios",
     "newArchEnabled": true,
     "splash": {
-      "image": "./assets/splash-icon.png",
+      "image": "./assets/krios new logo with no background.png",
       "resizeMode": "contain",
-      "backgroundColor": "#0a0a0f"
+      "backgroundColor": "#4c1d95"
     },
     "ios": {
       "supportsTablet": true,
@@ -22,8 +22,9 @@
     },
     "android": {
       "adaptiveIcon": {
-        "foregroundImage": "./assets/adaptive-icon.png",
-        "backgroundColor": "#0a0a0f"
+        "foregroundImage": "./assets/krios-mark.png",
+        "backgroundColor": "#4c1d95",
+        "monochromeImage": "./assets/monochrome-icon.png"
       },
       "edgeToEdgeEnabled": true,
       "predictiveBackGestureEnabled": false,
@@ -42,8 +43,8 @@
       [
         "expo-notifications",
         {
-          "icon": "./assets/icon.png",
-          "color": "#6366f1"
+          "icon": "./assets/krios new logo with no background.png",
+          "color": "#4c1d95"
         }
       ],
       "expo-audio"
