@@ -15,7 +15,7 @@ import {
   Image,
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
-import * as Haptics from 'expo-haptics';
+import * as Haptics from '../utils/haptics';
 import * as ImagePicker from 'expo-image-picker';
 import { useTheme } from '../context/ThemeContext';
 import RoomService from '../services/roomService';
@@ -23,6 +23,7 @@ import { uploadImage } from '../services/cloudinaryService';
 import type { RoomDetail } from '../types/room';
 import { roomStorage } from '../db/roomDb';
 import ConfirmationModal from './ConfirmationModal';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 interface RoomSettingsModalProps {
   visible: boolean;
@@ -48,6 +49,7 @@ export function RoomSettingsModal({
   onRoomLeft,
 }: RoomSettingsModalProps) {
   const { colors, isDark } = useTheme();
+  const insets = useSafeAreaInsets();
 
   // ── Form state ──────────────────────────────────────────────────────────
   const [name, setName] = useState('');
@@ -55,6 +57,8 @@ export function RoomSettingsModal({
   const [isPublic, setIsPublic] = useState(false);
   const [requireApproval, setRequireApproval] = useState(false);
   const [showJoinCode, setShowJoinCode] = useState(false);
+  const [membersCanInvite, setMembersCanInvite] = useState(false);
+  const [chatLocked, setChatLocked] = useState(false);
   const [retention, setRetention] = useState(3);
   const [maxMembers, setMaxMembers] = useState('20');
   const [coverImage, setCoverImage] = useState<string | null>(null);
@@ -64,6 +68,9 @@ export function RoomSettingsModal({
 
   // ── Loading states ──────────────────────────────────────────────────────
   const [saving, setSaving] = useState(false);
+  const [savingChatLock, setSavingChatLock] = useState(false);
+  const [showChatLockConfirm, setShowChatLockConfirm] = useState(false);
+  const [chatLockError, setChatLockError] = useState<string | null>(null);
   const [deleting, setDeleting] = useState(false);
   const [leaving, setLeaving] = useState(false);
 
@@ -81,6 +88,8 @@ export function RoomSettingsModal({
       setIsPublic(!!room.isPublic);
       setRequireApproval(!!room.requireApproval);
       setShowJoinCode(!!room.showJoinCode);
+      setMembersCanInvite(room.membersCanInvite === true);
+      setChatLocked(room.chatLocked === true);
       setRetention(room.chatRetentionDays ?? 3);
       setMaxMembers(String(room.maxMembers ?? 20));
       setCoverImage(room.coverImage || null);
@@ -159,7 +168,10 @@ export function RoomSettingsModal({
           chatRetentionDays: retention,
           requireApproval,
           showJoinCode,
-        })
+        }),
+        isOwner && membersCanInvite !== (room.membersCanInvite === true)
+          ? RoomService.setInvitePolicy(roomId, membersCanInvite)
+          : Promise.resolve(),
       ]);
 
       onSave({
@@ -170,6 +182,8 @@ export function RoomSettingsModal({
         isPrivate: !isPublic,
         requireApproval,
         showJoinCode,
+        membersCanInvite,
+        chatLocked,
         chatRetentionDays: retention,
         maxMembers: parseInt(maxMembers, 10) || room.maxMembers,
         coverImage: coverImage || null,
@@ -182,7 +196,36 @@ export function RoomSettingsModal({
     } finally {
       setSaving(false);
     }
-  }, [room, roomId, name, description, isPublic, requireApproval, showJoinCode, retention, maxMembers, coverImage, roomDp, hasChanges, onSave, onClose]);
+  }, [room, roomId, name, description, isPublic, requireApproval, showJoinCode, membersCanInvite, chatLocked, retention, maxMembers, coverImage, roomDp, hasChanges, isOwner, onSave, onClose]);
+
+  const saveChatLock = useCallback(async (locked: boolean) => {
+    if (!room) return;
+    setSavingChatLock(true);
+    setChatLockError(null);
+    try {
+      await RoomService.setChatLock(roomId, locked);
+      setChatLocked(locked);
+      onSave({ ...room, chatLocked: locked });
+    } catch (error: any) {
+      setChatLockError(error?.response?.data?.message || 'Could not update room chat. Please try again.');
+    } finally {
+      setSavingChatLock(false);
+    }
+  }, [room, roomId, onSave]);
+
+  const handleChatLockToggle = useCallback((locked: boolean) => {
+    if (locked) {
+      setChatLockError(null);
+      setShowChatLockConfirm(true);
+      return;
+    }
+    void saveChatLock(false);
+  }, [saveChatLock]);
+
+  const confirmChatLock = useCallback(() => {
+    setShowChatLockConfirm(false);
+    void saveChatLock(true);
+  }, [saveChatLock]);
 
   const removeRoomFromLocalCache = useCallback(() => {
     try {
@@ -258,7 +301,7 @@ export function RoomSettingsModal({
         <View
           style={[
             styles.sheet,
-            { backgroundColor: sheetBg, borderColor: colors.borderColor },
+            { backgroundColor: sheetBg, borderColor: colors.borderColor, paddingBottom: Math.max(insets.bottom, 16) },
           ]}
         >
           {/* ── Header ───────────────────────────────────────────────────── */}
@@ -518,7 +561,66 @@ export function RoomSettingsModal({
             )}
 
             {/* ══════════════════════════════════════════════════════════════
-                SECTION 3: Logistics (owner only)
+                SECTION 3: Member controls
+                ══════════════════════════════════════════════════════════════ */}
+            {canManageRoom && (
+              <View style={[styles.section, { backgroundColor: sectionBg }]}>
+                <View style={styles.sectionHeader}>
+                  <Ionicons name="people" size={14} color="#06b6d4" />
+                  <Text style={[styles.sectionTitle, { color: colors.textSecondary }]}>
+                    MEMBER CONTROLS
+                  </Text>
+                </View>
+
+                {isOwner && (
+                  <>
+                    <View style={styles.toggleRow}>
+                      <View style={styles.toggleInfo}>
+                        <Text style={[styles.toggleLabel, { color: colors.text }]}>
+                          Let members add friends
+                        </Text>
+                        <Text style={[styles.toggleDesc, { color: colors.textTertiary }]}>
+                          Let every member add accepted friends. Turn it off to keep invites owner/admin-only.
+                        </Text>
+                      </View>
+                      <Switch
+                        value={membersCanInvite}
+                        onValueChange={value => updateField(setMembersCanInvite, value)}
+                        trackColor={{ false: isDark ? '#333' : '#ccc', true: colors.primary }}
+                      />
+                    </View>
+                    <View style={[styles.divider, { backgroundColor: colors.borderColor }]} />
+                  </>
+                )}
+
+                <View style={styles.toggleRow}>
+                  <View style={styles.toggleInfo}>
+                    <Text style={[styles.toggleLabel, { color: colors.text }]}>
+                      {savingChatLock ? 'Updating room chat…' : 'Lock messaging'}
+                    </Text>
+                    <Text style={[styles.toggleDesc, { color: colors.textTertiary }]}>
+                      {chatLocked
+                        ? 'Only the owner and admins can send messages.'
+                        : 'Members and admins can send messages.'}
+                    </Text>
+                  </View>
+                  <Switch
+                    value={chatLocked}
+                    onValueChange={handleChatLockToggle}
+                    disabled={savingChatLock}
+                    trackColor={{ false: isDark ? '#333' : '#ccc', true: colors.primary }}
+                  />
+                </View>
+                {chatLockError && (
+                  <Text style={[styles.toggleDesc, { color: '#ef4444', marginTop: 8 }]}>
+                    {chatLockError}
+                  </Text>
+                )}
+              </View>
+            )}
+
+            {/* ══════════════════════════════════════════════════════════════
+                SECTION 4: Logistics (owner only)
                 ══════════════════════════════════════════════════════════════ */}
             {canManageRoom && (
               <View style={[styles.section, { backgroundColor: sectionBg }]}>
@@ -850,6 +952,18 @@ export function RoomSettingsModal({
           destructive={true}
           onConfirm={executeLeaveRoom}
           onCancel={() => setShowLeaveConfirm(false)}
+        />
+
+        <ConfirmationModal
+          visible={showChatLockConfirm}
+          title="Lock room messaging?"
+          message="Members can still read the conversation, but only the owner and admins will be able to send messages."
+          confirmText="Lock messaging"
+          cancelText="Cancel"
+          isDark={isDark}
+          destructive={true}
+          onConfirm={confirmChatLock}
+          onCancel={() => setShowChatLockConfirm(false)}
         />
       </KeyboardAvoidingView>
     </Modal>

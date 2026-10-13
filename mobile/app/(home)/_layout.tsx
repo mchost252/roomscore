@@ -1,9 +1,11 @@
 import React, { useState, useCallback, useEffect, useMemo, useRef } from 'react';
 import { Stack, usePathname, useRouter } from 'expo-router';
-import { View, StyleSheet, InteractionManager } from 'react-native';
+import { BackHandler, View, StyleSheet, InteractionManager } from 'react-native';
+import { StatusBar } from 'expo-status-bar';
 import * as Notifications from 'expo-notifications';
 import { useSettingsStore } from '../../src/store/useSettingsStore';
 import {
+  HOME_TABS,
   HOME_TAB_ROUTES,
   getHomeTabIndex as resolveHomeTabIndex,
   isPrimaryHomePath,
@@ -12,15 +14,18 @@ import SidebarNav from '../../components/SidebarNav';
 import BottomTabBar from '../../components/BottomTabBar';
 import { NotificationProvider } from '../../context/NotificationContext';
 import { HomeNavContext } from '../../context/HomeNavContext';
+import { HomeDateContext } from '../../context/HomeDateContext';
 import AIBlobToast from '../../components/ai/AIBlobToast';
 import { aiBehaviorEngine } from '../../services/aiBehaviorEngine';
 import { useAuth } from '../../context/AuthContext';
-import notificationService from '../../services/notificationService';
+import notificationService, { resolveNotificationDestination } from '../../services/notificationService';
+import { useTheme } from '../../context/ThemeContext';
 
 export default function HomeLayout() {
   const pathname = usePathname();
   const router = useRouter();
   const { user } = useAuth();
+  const { isDark, colors } = useTheme();
   // Subscribed to the settings store, so a change in Settings re-renders this
   // layout immediately. Persisted via MMKV, which hydrates synchronously — no flash.
   const navStyle = useSettingsStore((s) => s.navigationStyle);
@@ -37,6 +42,14 @@ export default function HomeLayout() {
 
   const [aiToast, setAiToast] = useState<{ message: string; action: string } | null>(null);
   const [showAiToast, setShowAiToast] = useState(false);
+  const [homeReadyUserId, setHomeReadyUserId] = useState<string | null>(null);
+  // Shared day filter. Home owns the calendar; RoomDetail reads the same value
+  // so entering a room shows the day the user is actually looking at.
+  const [selectedDate, setSelectedDate] = useState(() => new Date());
+  const homeReady = !!user?.id && homeReadyUserId === user.id;
+  const setHomeReady = useCallback((ready: boolean) => {
+    setHomeReadyUserId(ready && user?.id ? user.id : null);
+  }, [user?.id]);
 
   const showAiToastFn = useCallback((toast: { message: string; action: string }) => {
     setAiToast(toast);
@@ -47,29 +60,17 @@ export default function HomeLayout() {
     setShowAiToast(false);
   }, []);
 
-  const handleNotificationData = useCallback((data: Record<string, unknown> | undefined, body = '') => {
+  const handleNotificationData = useCallback((data: Record<string, unknown> | undefined, _body = '') => {
     if (!data) return;
-    const type = String(data.type || data.notificationType || '');
-    const roomId = data.roomId ? String(data.roomId) : '';
-    const friendId = String(data.friendId || data.senderId || '');
-    const taskId = data.taskId ? String(data.taskId) : '';
-
-    if (type === 'direct_message' && friendId) {
-      router.push({ pathname: '/(home)/chat', params: { friendId, requestStatus: 'accepted' } });
-    } else if (type === 'friend_request' || type === 'friend_request_accepted') {
-      router.push('/(home)/more');
-    } else if (roomId && (type.includes('room') || type === 'room_updated' || type === 'task_reminder' || type === 'task_completed')) {
-      if (type === 'room_updated') {
-        router.push({ pathname: '/(home)/room-chat', params: { roomId, roomName: String(data.roomName || 'Room') } });
-      } else if (taskId) {
-        router.push({ pathname: '/(home)/room-task-thread', params: { roomId, taskId, taskTitle: body } });
-      } else {
-        router.push({ pathname: '/(home)/room-detail', params: { roomId } });
-      }
-    } else if (taskId || type === 'due-reminder') {
-      router.push({ pathname: '/(home)/task-thread', params: { taskId, taskTitle: body } });
-    } else if (type === 'morning-digest' || type === 'evening-preview' || type === 'achievement_unlocked') {
-      router.push('/(home)');
+    const destination = resolveNotificationDestination(String(data.type || data.notificationType || ''), data);
+    if (destination) {
+      router.push(destination as any);
+    } else if (data.roomId) {
+      router.push({ pathname: '/(home)/room-detail', params: { roomId: String(data.roomId) } });
+    } else if (data.taskId) {
+      router.push({ pathname: '/(home)/task-thread', params: { taskId: String(data.taskId) } });
+    } else if (data.senderId) {
+      router.push({ pathname: '/(home)/chat', params: { friendId: String(data.senderId) } });
     }
     notificationService.syncUnreadBadge().catch(() => {});
   }, [router]);
@@ -99,18 +100,26 @@ export default function HomeLayout() {
     };
   }, [handleNotificationData]);
 
-  // AI toast — deferred past the slide-in animation and shown at most once per
-  // session. Previously ran aiBehaviorEngine.load() + getProfileSummary() on
-  // every mount, competing with the JS thread during the Home transition.
   const aiToastShownRef = useRef(false);
+  const toastUserIdRef = useRef<string | undefined>(user?.id);
+
   useEffect(() => {
-    if (aiToastShownRef.current || !user?.id) return;
+    toastUserIdRef.current = user?.id;
+    aiToastShownRef.current = false;
+    setHomeReadyUserId(null);
+  }, [user?.id]);
+
+  useEffect(() => {
+    if (aiToastShownRef.current || !user?.id || !homeReady) return;
+    let cancelled = false;
+
     const handle = InteractionManager.runAfterInteractions(() => {
-      // Additional 4s delay — toast is low priority, let the screen fully settle
-      const timer = setTimeout(async () => {
+      if (cancelled || toastUserIdRef.current !== user?.id) return;
+      void (async () => {
         try {
           await aiBehaviorEngine.load();
           const summary = await aiBehaviorEngine.getProfileSummary();
+          if (cancelled || toastUserIdRef.current !== user?.id) return;
 
           const hour = new Date().getHours();
           const currentPeriod =
@@ -136,11 +145,14 @@ export default function HomeLayout() {
         } catch {
           // best-effort; never block UI on AI toast
         }
-      }, 4000);
-      return () => clearTimeout(timer);
+      })();
     });
-    return () => handle.cancel();
-  }, [user?.id]); // showAiToastFn is stable (useCallback with no deps) — omit it
+
+    return () => {
+      cancelled = true;
+      handle.cancel();
+    };
+  }, [homeReady, user?.id, showAiToastFn]);
 
   useEffect(() => {
     const prefetch = (router as any).prefetch;
@@ -159,7 +171,19 @@ export default function HomeLayout() {
 
   const routeHomeTabIndex = getHomeTabIndex(pathname);
   const isPrimaryHomeTab = isPrimaryHomePath(pathname);
+  const isHomeScreen = HOME_TABS[0].exact.some(route => route === pathname);
   const activeNavTabIndex = optimisticHomeTabIndex ?? routeHomeTabIndex;
+
+  useEffect(() => {
+    if (!isPrimaryHomeTab || isHomeScreen) return undefined;
+
+    const subscription = BackHandler.addEventListener('hardwareBackPress', () => {
+      router.replace(HOME_TAB_ROUTES[0] as any);
+      return true;
+    });
+
+    return () => subscription.remove();
+  }, [isHomeScreen, isPrimaryHomeTab, router]);
 
   // pathname changes on every navigation. Reading it through a ref keeps
   // navigateHomeTab referentially stable — without this, the callback identity
@@ -201,17 +225,23 @@ export default function HomeLayout() {
     aiToast,
     showAiToast: showAiToastFn,
     hideAiToast: hideAiToastFn,
-  }), [openAIChat, openAddTask, navigateHomeTab, setOpenAIChatStable, setOpenAddTaskStable, aiToast, showAiToastFn, hideAiToastFn]);
+    homeReady,
+    setHomeReady,
+  }), [openAIChat, openAddTask, navigateHomeTab, setOpenAIChatStable, setOpenAddTaskStable, aiToast, showAiToastFn, hideAiToastFn, homeReady, setHomeReady]);
+
+  const homeDateValue = React.useMemo(() => ({ selectedDate, setSelectedDate }), [selectedDate]);
 
   return (
     <NotificationProvider>
+      <HomeDateContext.Provider value={homeDateValue}>
       <HomeNavContext.Provider value={ctxValue}>
         <View style={styles.root}>
+          <StatusBar style={isDark ? 'light' : 'dark'} backgroundColor={colors.background.primary} />
           <Stack screenOptions={{ 
          headerShown: false, 
          animation: homeTabAnimation,
          gestureEnabled: true,
-         contentStyle: { backgroundColor: '#080810' },
+         contentStyle: { backgroundColor: colors.background.primary },
          presentation: 'card'
        }}>
            <Stack.Screen name="index" options={{ animation: homeTabAnimation, gestureEnabled: true, presentation: 'card' }} />
@@ -219,6 +249,7 @@ export default function HomeLayout() {
            <Stack.Screen name="room-detail" options={{ animation: 'slide_from_right', gestureEnabled: true, presentation: 'card' }} />
            <Stack.Screen name="profile" options={{ animation: homeTabAnimation, gestureEnabled: true, presentation: 'card' }} />
            <Stack.Screen name="settings" options={{ animation: 'slide_from_right', gestureEnabled: true, presentation: 'card' }} />
+           <Stack.Screen name="personal-context" options={{ animation: 'slide_from_right', gestureEnabled: true, presentation: 'card' }} />
            {/* More is a modal so Android hardware-back closes it and it can sit
                above the nav overlay (which paints over <Stack>). */}
            <Stack.Screen name="more" options={{ animation: 'slide_from_bottom', gestureEnabled: true, presentation: 'modal' }} />
@@ -226,7 +257,8 @@ export default function HomeLayout() {
            <Stack.Screen name="activity" options={{ animation: 'slide_from_right', gestureEnabled: true, presentation: 'card' }} />
            <Stack.Screen name="task-thread" options={{ animation: 'slide_from_right', gestureEnabled: true, presentation: 'card' }} />
            <Stack.Screen name="room-task-thread" options={{ animation: 'slide_from_right', gestureEnabled: true, presentation: 'card' }} />
-           <Stack.Screen name="focus-session" options={{ animation: 'slide_from_right', gestureEnabled: true, presentation: 'card' }} />
+           <Stack.Screen name="room-chat" options={{ animation: 'slide_from_right', gestureEnabled: true, presentation: 'card' }} />
+           <Stack.Screen name="focus-session" options={{ animation: 'fade', gestureEnabled: false, presentation: 'transparentModal', contentStyle: { backgroundColor: 'transparent' } }} />
            <Stack.Screen name="ai-chat" options={{ animation: 'slide_from_right', gestureEnabled: true, presentation: 'card' }} />
            <Stack.Screen name="messages" options={{ animation: homeTabAnimation, gestureEnabled: true, presentation: 'card' }} />
            <Stack.Screen name="chat" options={{ animation: 'slide_from_right', gestureEnabled: true, presentation: 'card' }} />
@@ -257,14 +289,15 @@ export default function HomeLayout() {
              actionLabel={aiToast?.action}
              onAction={() => {
                setShowAiToast(false);
-               openAIChat();
+               router.push('/(home)/focus-session');
              }}
              onClose={hideAiToastFn}
            />
          )}
        </View>
-    </HomeNavContext.Provider>
-    </NotificationProvider>
+     </HomeNavContext.Provider>
+    </HomeDateContext.Provider>
+     </NotificationProvider>
   );
 }
 

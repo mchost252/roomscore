@@ -1,0 +1,47 @@
+# EAS Build uses this file instead of .gitignore, so keep generated/dependency
+# exclusions here as well.
+node_modules/
+.expo/
+dist/
+web-build/
+expo-env.d.ts
+.kotlin/
+*.orig.*
+*.jks
+*.p8
+*.p12
+*.key
+*.mobileprovision
+.metro-health-check*
+npm-debug.*
+yarn-debug.*
+yarn-error.*
+.DS_Store
+*.pem
+*.tsbuildinfo
+/ios
+/android
+
+# Never upload local environment files. Configure required EXPO_PUBLIC_* values
+# in the EAS development environment instead.
+.env
+.env.*
+!.env.example
+
+# Local-only planning, diagnostics, and generated scratch files.
+BACKEND_CHANGES.txt
+check.js
+check2.js
+check3.js
+check4.js
+fix_theme.js
+make_new.py
+morning-flow.txt
+perfomace bottle neck.txt
+Room
+tsc_output.txt
+_verify.mjs
+test.js
+krios-rebuild-plan with images.pdf
+krios-rebuild-plan with images.txt
+krios-room-detail-screen replosih idea.txt

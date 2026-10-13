@@ -32,6 +32,11 @@ router.post('/', async (req, res, next) => {
       const event = { userId: req.user.id, blockedUserId: userId };
       io.to(`user:${req.user.id}`).emit('user:blocked', event);
       io.to(`user:${userId}`).emit('user:blocked', event);
+      // Prune DM presence subscriptions between these users to avoid stale
+      // subscriptions leaking presence/typing events after a block.
+      if (typeof io.pruneDmSubscriptionsBetween === 'function') {
+        try { io.pruneDmSubscriptionsBetween(req.user.id, userId); } catch (e) { /* best-effort */ }
+      }
     }
     res.json({ success: true, block: { ...block, user: { ...user, _id: user.id } } });
   } catch (error) { next(error); }
@@ -50,6 +55,10 @@ async function unblock(req, res, next) {
       const event = { userId: req.user.id, blockedUserId: userId };
       io.to(`user:${req.user.id}`).emit('user:unblocked', event);
       io.to(`user:${userId}`).emit('user:unblocked', event);
+      // Best-effort prune in case any subscriptions remained; safe to call on unblock.
+      if (typeof io.pruneDmSubscriptionsBetween === 'function') {
+        try { io.pruneDmSubscriptionsBetween(req.user.id, userId); } catch (e) { /* best-effort */ }
+      }
     }
     res.json({ success: true, message: 'User unblocked' });
   } catch (error) { next(error); }

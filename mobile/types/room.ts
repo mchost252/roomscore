@@ -30,6 +30,18 @@ export interface RoomDetail {
   groupAura?: number;         // Aggregate room aura score
   onlineCount?: number;       // Members currently active
   weeklyPoints?: number;      // Sprint points (resets Sunday midnight)
+  viewerMembershipStatus?: string | null;
+  viewerIsPinned?: boolean;
+  viewerIsMuted?: boolean;
+  membersCanInvite?: boolean;
+  unreadCount?: number;
+  chatLocked?: boolean;
+  lastMessage?: {
+    content?: string | null;
+    createdAt?: string;
+    mediaUrl?: string | null;
+    mediaType?: 'image' | 'file' | null;
+  } | null;
   // Relations (populated when fetching room details)
   members?: RoomMember[];
   tasks?: RoomTask[];
@@ -68,6 +80,7 @@ export interface RoomTask {
   isActive: boolean;
   hasThread?: boolean;         // Owner opt-in: social thread enabled
   isCompleted?: boolean;      // Whether current user has completed this task
+  completedAt?: string;      // Completion timestamp for the current user
   createdAt: string;
   createdBy?: string;         // User ID of the task creator
   status?: RoomTaskStatus;    // UI injected state

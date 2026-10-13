@@ -148,10 +148,43 @@ exports.updateTaskSchema = Joi.object({
 });
 
 // Chat schema
-exports.sendMessageSchema = Joi.object({
-  message: Joi.string().min(1).max(2000).required(),
+// `message` may be empty when the message carries a photo or document instead,
+// so text and media are each validated but only one of them is required.
+const messageBody = {
+  message: Joi.string().max(2000).allow(''),
   replyToId: Joi.string().allow(null, ''),
-  replyToText: Joi.string().max(200).allow(null, '')
-});
+  replyToText: Joi.string().max(200).allow(null, ''),
+  mediaUrl: cloudinaryUrl.allow(null, ''),
+  mediaType: Joi.string().valid('image', 'file'),
+  mediaName: Joi.string().max(255).allow(null, ''),
+  mediaSize: Joi.number().integer().min(0),
+  // Forwarding: the server copies the source body and media, so the client sends
+  // only the source id. The forwarded flag itself is never client-supplied.
+  forwardId: Joi.string().allow(null, '')
+};
+
+const requireTextOrMedia = (value, helpers) => {
+  const hasText = typeof value.message === 'string' && value.message.trim().length > 0;
+  const hasMedia = typeof value.mediaUrl === 'string' && value.mediaUrl.length > 0;
+  const isForward = typeof value.forwardId === 'string' && value.forwardId.length > 0;
+  if (!hasText && !hasMedia && !isForward) return helpers.error('any.required');
+  // The renderer branches on mediaType, so media can never arrive without it.
+  if (hasMedia && !hasText && !value.mediaType) return helpers.error('any.invalid');
+  return value;
+};
+
+exports.sendMessageSchema = Joi.object(messageBody)
+  .custom(requireTextOrMedia)
+  .messages({
+    'any.required': 'A message or an attachment is required',
+    'any.invalid': 'mediaType is required when sending an attachment without text'
+  });
+
+exports.sendDirectMessageSchema = Joi.object(messageBody)
+  .custom(requireTextOrMedia)
+  .messages({
+    'any.required': 'A message or an attachment is required',
+    'any.invalid': 'mediaType is required when sending an attachment without text'
+  });
 
 module.exports.validate = validate;

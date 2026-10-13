@@ -335,7 +335,7 @@ router.get('/:roomId', protect, isRoomMember, async (req, res) => {
     });
     
   } catch (error) {
-    logger.error('Error getting orbit summary:', error);
+    logger.error('Error getting orbit summary');
     res.status(500).json({
       success: false,
       message: 'Failed to get orbit summary'
@@ -388,7 +388,7 @@ router.get('/:roomId/mvp-history', protect, isRoomMember, async (req, res) => {
     });
     
   } catch (error) {
-    logger.error('Error getting MVP history:', error);
+    logger.error('Error getting MVP history');
     res.status(500).json({
       success: false,
       message: 'Failed to get MVP history'
@@ -446,7 +446,7 @@ router.get('/:roomId/today-mvp', protect, isRoomMember, async (req, res) => {
     });
     
   } catch (error) {
-    logger.error('Error getting today MVP:', error);
+    logger.error('Error getting today MVP');
     res.status(500).json({
       success: false,
       message: 'Failed to get today MVP'
@@ -495,7 +495,7 @@ router.post('/:roomId/mark-seen', protect, isRoomMember, async (req, res) => {
     });
     
   } catch (error) {
-    logger.error('Error marking summary as seen:', error);
+    logger.error('Error marking summary as seen');
     res.status(500).json({
       success: false,
       message: 'Failed to mark summary as seen'
@@ -531,7 +531,7 @@ router.get('/:roomId/should-show', protect, isRoomMember, async (req, res) => {
     });
     
   } catch (error) {
-    logger.error('Error checking summary status:', error);
+    logger.error('Error checking summary status');
     res.status(500).json({
       success: false,
       message: 'Failed to check summary status'

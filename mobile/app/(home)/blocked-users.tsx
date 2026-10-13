@@ -1,5 +1,6 @@
 import React, { useCallback, useState } from 'react';
 import { Alert, FlatList, StyleSheet, Text, TouchableOpacity, View } from 'react-native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useFocusEffect, useRouter } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import messageService from '../../services/messageService';
@@ -9,6 +10,7 @@ import ConfirmationModal from '../../components/ConfirmationModal';
 export default function BlockedUsersScreen() {
   const router = useRouter();
   const { colors, isDark } = useTheme();
+  const insets = useSafeAreaInsets();
   const [users, setUsers] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
   const [selectedUser, setSelectedUser] = useState<any | null>(null);
@@ -35,7 +37,7 @@ export default function BlockedUsersScreen() {
   };
   return <View style={[styles.container, { backgroundColor: colors.background.primary }]}>
     <View style={styles.header}><TouchableOpacity onPress={() => router.back()}><Ionicons name="chevron-back" size={24} color={colors.text} /></TouchableOpacity><Text style={[styles.title, { color: colors.text }]}>Blocked Users</Text><View style={{ width: 24 }} /></View>
-    {loading ? <Text style={[styles.empty, { color: colors.textSecondary }]}>Loading…</Text> : <FlatList data={users} keyExtractor={u => u.id || u._id || u.user_id} ListEmptyComponent={<Text style={[styles.empty, { color: colors.textSecondary }]}>You haven’t blocked anyone.</Text>} renderItem={({ item }) => <View style={[styles.row, { borderBottomColor: colors.border.primary }]}><View><Text style={[styles.name, { color: colors.text }]}>{item.username || 'User'}</Text></View><TouchableOpacity onPress={() => setSelectedUser(item)}><Text style={styles.action}>Unblock</Text></TouchableOpacity></View>} />}
+    {loading ? <Text style={[styles.empty, { color: colors.textSecondary }]}>Loading…</Text> : <FlatList data={users} keyExtractor={u => u.id || u._id || u.user_id} contentContainerStyle={{ paddingBottom: insets.bottom + 24 }} ListEmptyComponent={<Text style={[styles.empty, { color: colors.textSecondary }]}>You haven’t blocked anyone.</Text>} renderItem={({ item }) => <View style={[styles.row, { borderBottomColor: colors.border.primary }]}><View><Text style={[styles.name, { color: colors.text }]}>{item.username || 'User'}</Text></View><TouchableOpacity onPress={() => setSelectedUser(item)}><Text style={styles.action}>Unblock</Text></TouchableOpacity></View>} />}
     <ConfirmationModal
       visible={selectedUser !== null}
       title="Unblock user?"

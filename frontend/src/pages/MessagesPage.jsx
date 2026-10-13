@@ -231,11 +231,29 @@ const MessagesPage = () => {
       }));
     };
 
+    const handleDmReaction = ({ messageId, emoji, action, userId }) => {
+      if (!messageId || !emoji || !userId) return;
+      setMessages(prev => prev.map(message => {
+        if (message._id !== messageId) return message;
+        const reactions = Array.isArray(message.reactions) ? [...message.reactions] : [];
+        const index = reactions.findIndex(reaction =>
+          reaction.emoji === emoji && reaction.userId === userId
+        );
+        if (action === 'remove') {
+          if (index >= 0) reactions.splice(index, 1);
+        } else if (index < 0) {
+          reactions.push({ emoji, userId });
+        }
+        return { ...message, reactions };
+      }));
+    };
+
     socket.on('new_direct_message', handleNewDirectMessage);
     socket.on('user:status', handleUserStatus);
     socket.on('users:online', handleOnlineUsers);
     socket.on('dm:read', handleDmRead);
     socket.on('dm:delivered', handleDmDelivered);
+    socket.on('dm:reaction', handleDmReaction);
 
     const handleFriendRemoved = ({ friendId }) => {
       // If the current chat was removed, exit the chat
@@ -256,6 +274,7 @@ const MessagesPage = () => {
       socket.off('users:online', handleOnlineUsers);
       socket.off('dm:read', handleDmRead);
       socket.off('dm:delivered', handleDmDelivered);
+      socket.off('dm:reaction', handleDmReaction);
       socket.off('friend:removed');
     };
   }, [socket, selectedFriend, user]);

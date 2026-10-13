@@ -63,14 +63,14 @@ router.post('/subscribe', protect, async (req, res, next) => {
       }
     });
 
-    logger.info(`User ${req.user.email} subscribed to push notifications`);
+    logger.info('User subscribed to push notifications');
     
     res.json({
       success: true,
       message: 'Successfully subscribed to push notifications'
     });
   } catch (error) {
-    logger.error('Error subscribing to push notifications:', error);
+    logger.error('Error subscribing to push notifications');
     next(error);
   }
 });
@@ -135,14 +135,14 @@ router.post('/unsubscribe', protect, async (req, res, next) => {
       data: { pushSubscription: null }
     });
 
-    logger.info(`User ${req.user.email} unsubscribed from push notifications`);
+    logger.info('User unsubscribed from push notifications');
     
     res.json({
       success: true,
       message: 'Successfully unsubscribed from push notifications'
     });
   } catch (error) {
-    logger.error('Error unsubscribing from push notifications:', error);
+    logger.error('Error unsubscribing from push notifications');
     next(error);
   }
 });

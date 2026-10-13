@@ -1,10 +1,25 @@
-const { prisma } = require('../config/database');
+const { prisma, isSQLite } = require('../config/database');
 const { getIO } = require('../socket/io');
 const logger = require('../utils/logger');
 const {
   getNotificationMetadata,
   buildNotificationDedupeKey,
 } = require('../utils/notificationContract');
+
+function parseData(value) {
+  if (value && typeof value === 'object') return value;
+  if (typeof value !== 'string') return {};
+  try { return JSON.parse(value); } catch (_) { return {}; }
+}
+
+function serializeData(value) {
+  return isSQLite ? JSON.stringify(value || {}) : value || {};
+}
+
+function normalizeNotification(notification) {
+  if (!notification) return null;
+  return { ...notification, data: parseData(notification.data) };
+}
 
 class NotificationService {
   static defaultPreferences() {
@@ -18,6 +33,8 @@ class NotificationService {
         achievements: true,
         system: true,
       },
+      radar: { mode: 'gentle' },
+      roomPrivacy: { inviteOnly: false, invitePromptSeen: false, invitePromptVersion: 0 },
       sound: true,
       vibration: true,
       quietHours: { enabled: false, start: '22:00', end: '07:00', timezone: 'UTC' },
@@ -36,6 +53,8 @@ class NotificationService {
       ...defaults,
       ...parsed,
       categories: { ...defaults.categories, ...(parsed.categories || {}) },
+      radar: { ...defaults.radar, ...(parsed.radar || {}) },
+      roomPrivacy: { ...defaults.roomPrivacy, ...(parsed.roomPrivacy || {}) },
       quietHours: { ...defaults.quietHours, ...(parsed.quietHours || {}) },
     };
   }
@@ -55,6 +74,8 @@ class NotificationService {
       ...current,
       ...defined,
       categories: { ...current.categories, ...(defined.categories || {}) },
+      radar: { ...current.radar, ...(defined.radar || {}) },
+      roomPrivacy: { ...current.roomPrivacy, ...(defined.roomPrivacy || {}) },
       quietHours: { ...current.quietHours, ...(defined.quietHours || {}) },
     });
     await prisma.user.update({
@@ -90,7 +111,7 @@ class NotificationService {
   }
 
   static async getUnreadSummary(userId) {
-    const [notificationGroups, messageUnread, pendingFriendRequests] = await Promise.all([
+    const [notificationGroups, messageUnread, pendingFriendRequests, directMessageNotifications, friendRequestNotifications] = await Promise.all([
       prisma.notification.groupBy({
         by: ['category'],
         where: { userId, read: false },
@@ -109,18 +130,22 @@ class NotificationService {
       prisma.friend.count({
         where: { toUserId: userId, status: 'pending' },
       }),
+      prisma.notification.count({
+        where: { userId, type: 'direct_message', read: false },
+      }),
+      prisma.notification.count({
+        where: { userId, type: 'friend_request', read: false },
+      }),
     ]);
 
-    const notifications = notificationGroups.reduce((sum, group) => sum + group._count.id, 0);
+    const allNotifications = notificationGroups.reduce((sum, group) => sum + group._count.id, 0);
+    const notifications = Math.max(0, allNotifications - directMessageNotifications);
     const rooms = notificationGroups
       .filter(group => group.category === 'rooms')
       .reduce((sum, group) => sum + group._count.id, 0);
-    const friendRequestNotifications = await prisma.notification.count({
-      where: { userId, type: 'friend_request', read: false },
-    });
     const friendRequests = pendingFriendRequests;
     const additionalFriendRequests = Math.max(0, friendRequests - friendRequestNotifications);
-    const messages = messageUnread;
+    const messages = Math.max(messageUnread, directMessageNotifications);
 
     return {
       total: notifications + messages + additionalFriendRequests,
@@ -145,13 +170,11 @@ class NotificationService {
     occurrence,
   }) {
     try {
-      // Support both recipientId and userId for backward compatibility
       const targetUserId = recipientId || userId;
-      
-      // Ensure userId is a string
-      const userIdString = targetUserId?._id ? targetUserId._id.toString() : 
-                          (typeof targetUserId === 'object' ? targetUserId.toString() : targetUserId);
-      
+      const userIdString = targetUserId?._id
+        ? targetUserId._id.toString()
+        : (typeof targetUserId === 'object' ? targetUserId.toString() : targetUserId);
+
       if (!userIdString) {
         logger.warn('No userId provided for notification');
         return null;
@@ -166,43 +189,56 @@ class NotificationService {
             occurrence,
           })
         : null);
+
+      if (resolvedDedupeKey) {
+        const existing = await prisma.notification.findUnique({
+          where: {
+            userId_dedupeKey: {
+              userId: userIdString,
+              dedupeKey: resolvedDedupeKey,
+            },
+          },
+        });
+        if (existing) return normalizeNotification(existing);
+      }
+
       const notificationData = {
         userId: userIdString,
         type,
         title,
         message,
-        data: {
+        data: serializeData({
+          type,
           ...(data || {}),
           ...(roomId ? { roomId } : {}),
-        },
+        }),
         category: metadata.category,
         priority: metadata.priority,
         dedupeKey: resolvedDedupeKey,
         read: false,
       };
-      const notification = resolvedDedupeKey
-        ? await prisma.notification.upsert({
+
+      let notification;
+      try {
+        notification = await prisma.notification.create({ data: notificationData });
+      } catch (error) {
+        if (resolvedDedupeKey && error?.code === 'P2002') {
+          const existing = await prisma.notification.findUnique({
             where: {
               userId_dedupeKey: {
                 userId: userIdString,
                 dedupeKey: resolvedDedupeKey,
               },
             },
-            create: notificationData,
-            update: {
-              title,
-              message,
-              data: data || null,
-              category: metadata.category,
-              priority: metadata.priority,
-              expiresAt: undefined,
-            },
-          })
-        : await prisma.notification.create({ data: notificationData });
+          });
+          return normalizeNotification(existing);
+        }
+        throw error;
+      }
 
+      const normalized = normalizeNotification(notification);
       logger.info(`Notification created for user ${userIdString}: ${type}`);
 
-      // Emit socket events
       try {
         const io = getIO();
         if (io) {
@@ -211,7 +247,7 @@ class NotificationService {
           });
           if (await this.shouldDeliver(userIdString, type, 'realtime')) {
             io.to(`user:${userIdString}`).emit('notification:new', {
-              notification: { ...notification, _id: notification.id, isRead: notification.read }
+              notification: { ...normalized, _id: normalized.id, isRead: normalized.read }
             });
           }
           io.to(`user:${userIdString}`).emit('notification:unreadCount', { unreadCount });
@@ -223,10 +259,9 @@ class NotificationService {
         logger.warn('Failed to emit socket event for notification:', emitErr.message);
       }
 
-      return notification;
+      return normalized;
     } catch (error) {
       logger.error('Error creating notification:', error);
-      // Don't throw - notifications should not break main functionality
       return null;
     }
   }
@@ -246,7 +281,7 @@ class NotificationService {
   static async notifyTaskDeadline(userId, task, room) {
     return this.createNotification({
       recipientId: userId,
-      type: 'task_deadline',
+      type: 'task_reminder',
       title: 'Task Deadline Approaching',
       message: `Task "${task.title}" deadline is approaching in ${room.name}`,
       roomId: room.id || room._id
@@ -257,7 +292,7 @@ class NotificationService {
   static async notifyAchievement(userId, achievementTitle, achievementMessage, room) {
     return this.createNotification({
       recipientId: userId,
-      type: 'achievement',
+      type: 'achievement_unlocked',
       title: achievementTitle,
       message: achievementMessage,
       roomId: room?.id || room?._id

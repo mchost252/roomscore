@@ -20,6 +20,7 @@ const passport = require('passport');
 const session = require('express-session');
 const { prisma, connectDatabase } = require('./config/database');
 const { startChatRetentionCleanup } = require('./services/chatRetentionService');
+const { startRadarReminderService } = require('./services/radarReminderService');
 
 // Import routes
 const authRoutes = require('./routes/auth');
@@ -39,6 +40,7 @@ const activityRoutes = require('./routes/activity');
 const trophyRoutes = require('./routes/trophies');
 const blockRoutes = require('./routes/blocks');
 const focusRoutes = require('./routes/focus');
+const personalContextRoutes = require('./routes/personalContext');
 
 
 // Import socket handler
@@ -129,7 +131,7 @@ app.use(passport.session());
 require('./config/passport')(passport);
 
 // Rate limiting - enabled to prevent abuse and reduce unnecessary API calls
-// Skip rate limiting for auth routes (register/login) to prevent blocking legitimate users
+// Auth endpoints use dedicated stricter limiters in routes/auth.js.
 const limiter = rateLimit({
   windowMs: parseInt(process.env.RATE_LIMIT_WINDOW_MS) || 15 * 60 * 1000, // 15 min
   max: parseInt(process.env.RATE_LIMIT_MAX_REQUESTS) || 1000, // Increased for Railway
@@ -198,12 +200,20 @@ connectDatabase()
           'ALTER TABLE "ChatMessage" ADD COLUMN IF NOT EXISTS "replyToId" TEXT;'
         );
         await prisma.$executeRawUnsafe(
+          'ALTER TABLE "ChatMessage" ADD COLUMN IF NOT EXISTS "deletedFor" TEXT;'
+        );
+        await prisma.$executeRawUnsafe(
           'ALTER TABLE "ChatMessage" ADD COLUMN IF NOT EXISTS "replyToText" TEXT;'
         );
         await prisma.$executeRawUnsafe(
           'ALTER TABLE "ChatMessage" ADD COLUMN IF NOT EXISTS "reactions" JSONB;'
         );
         logger.info('✅ Ensured ChatMessage compatibility columns exist');
+
+        await prisma.$executeRawUnsafe(
+          'ALTER TABLE "RoomTaskNode" ADD COLUMN IF NOT EXISTS "deletedFor" TEXT;'
+        );
+        logger.info('✅ Ensured RoomTaskNode deletion compatibility column exists');
 
         await prisma.$executeRawUnsafe(`
           CREATE TABLE IF NOT EXISTS "ConversationPreference" (
@@ -315,6 +325,7 @@ connectDatabase()
     // startKeepAlive();
     // Start chat retention cleanup
     startChatRetentionCleanup();
+    startRadarReminderService();
   })
   .catch((err) => {
     console.error('❌ PostgreSQL connection error:', err.message);
@@ -347,6 +358,7 @@ app.use('/api/activity', activityRoutes);
 app.use('/api/trophies', trophyRoutes);
 app.use('/api/blocks', blockRoutes);
 app.use('/api/me', focusRoutes);
+app.use('/api/personal-context', personalContextRoutes);
 
 // Health check
 

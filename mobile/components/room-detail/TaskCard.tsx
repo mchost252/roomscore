@@ -15,7 +15,7 @@ import { Ionicons } from '@expo/vector-icons';
 import { LinearGradient } from 'expo-linear-gradient';
 import { Image as ExpoImage } from 'expo-image';
 import Svg, { Path } from 'react-native-svg';
-import * as Haptics from 'expo-haptics';
+import * as Haptics from '../../utils/haptics';
 import { useTheme } from '../../context/ThemeContext';
 import { Task } from '../../types/room';
 import { API_BASE_URL } from '../../constants/config';
@@ -77,6 +77,7 @@ interface TaskCardProps {
   onComplete?: (task: Task) => void;
   accentColor?: string;
   variant?: TaskVariant;
+  hasUnreadThread?: boolean;
 }
 
 // ─── Task Type Icon ─────────────────────────────────────────────────────────
@@ -99,6 +100,7 @@ const TaskCard: React.FC<TaskCardProps> = ({
   onComplete,
   accentColor,
   variant = 'active',
+  hasUnreadThread = false,
 }) => {
   const { isDark } = useTheme();
 
@@ -242,6 +244,12 @@ const TaskCard: React.FC<TaskCardProps> = ({
                 <View style={[s.badge, { backgroundColor: 'rgba(99,102,241,0.12)', flexDirection: 'row', alignItems: 'center', gap: 3 }]}>
                   <Ionicons name="chatbubbles-outline" size={10} color="#6366f1" />
                   <Text style={[s.badgeText, { color: '#6366f1' }]}>THREAD</Text>
+                </View>
+              )}
+              {hasUnreadThread && (
+                <View style={[s.badge, s.unreadThreadBadge]}>
+                  <Ionicons name="radio" size={10} color="#ecfeff" />
+                  <Text style={[s.badgeText, { color: '#ecfeff' }]}>NEW THREAD</Text>
                 </View>
               )}
               {deadlineStr !== '' && (
@@ -419,6 +427,12 @@ const s = StyleSheet.create({
     fontSize: 9,
     fontWeight: '800',
     letterSpacing: 0.3,
+  },
+  unreadThreadBadge: {
+    backgroundColor: '#0891b2',
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 3,
   },
   bottomRow: {
     flexDirection: 'row',

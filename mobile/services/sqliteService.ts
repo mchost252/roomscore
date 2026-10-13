@@ -18,6 +18,22 @@ export interface LocalDirectMessage {
   status: 'sending' | 'sent' | 'delivered' | 'read' | 'failed';
   reply_to_id: string | null;
   reply_to_text: string | null;
+  /** Set when the quoted message was media, so the preview can say "Photo". */
+  reply_to_media_type?: 'image' | 'file' | null;
+  reply_to_media_name?: string | null;
+  /**
+   * Cloudinary URL of an attached photo or document, if the message has one.
+   * Optional so every existing construction site and cached row still
+   * satisfies the type; `null` simply means "no attachment".
+   */
+  media_url?: string | null;
+  media_type?: 'image' | 'file' | null;
+  media_name?: string | null;
+  media_size?: number | null;
+  /** Mirrors the server flag so restarts keep the "Forwarded" label. */
+  forwarded?: number | null;
+  /** Times the message was forwarded. Drives a "Forwarded many times" label. */
+  forward_count?: number | null;
   created_at: number;
   synced: number;
 }
@@ -131,6 +147,7 @@ class SQLiteService {
         points INTEGER DEFAULT 10,
         is_active INTEGER DEFAULT 1,
         is_completed INTEGER DEFAULT 0,
+        completed_at TEXT,
         due_date TEXT,
         days_of_week TEXT,
         all_day INTEGER DEFAULT 0,
@@ -145,6 +162,7 @@ class SQLiteService {
     for (const statement of [
       `ALTER TABLE tasks ADD COLUMN days_of_week TEXT`,
       `ALTER TABLE tasks ADD COLUMN all_day INTEGER DEFAULT 0`,
+      `ALTER TABLE tasks ADD COLUMN completed_at TEXT`,
     ]) {
       try { await this.db.execAsync(statement); } catch { /* Existing installs already have the column. */ }
     }
@@ -175,6 +193,12 @@ class SQLiteService {
         status TEXT DEFAULT 'sending',
         reply_to_id TEXT,
         reply_to_text TEXT,
+        media_url TEXT,
+        media_type TEXT,
+        media_name TEXT,
+        media_size INTEGER,
+        forwarded INTEGER DEFAULT 0,
+        forward_count INTEGER DEFAULT 0,
         created_at INTEGER NOT NULL,
         synced INTEGER DEFAULT 0
       );
@@ -184,6 +208,20 @@ class SQLiteService {
       CREATE INDEX IF NOT EXISTS idx_dm_synced ON direct_messages(synced);
       CREATE INDEX IF NOT EXISTS idx_dm_local_id ON direct_messages(local_id);
     `);
+
+    // Existing installs already have direct_messages without the media columns;
+    // CREATE TABLE IF NOT EXISTS cannot add them, so patch in place.
+    for (const [column, ddl] of [
+      ['media_url', 'ALTER TABLE direct_messages ADD COLUMN media_url TEXT'],
+      ['media_type', 'ALTER TABLE direct_messages ADD COLUMN media_type TEXT'],
+      ['media_name', 'ALTER TABLE direct_messages ADD COLUMN media_name TEXT'],
+      ['media_size', 'ALTER TABLE direct_messages ADD COLUMN media_size INTEGER'],
+      ['forwarded', 'ALTER TABLE direct_messages ADD COLUMN forwarded INTEGER DEFAULT 0'],
+      ['forward_count', 'ALTER TABLE direct_messages ADD COLUMN forward_count INTEGER DEFAULT 0'],
+    ] as const) {
+      try { await this.db.execAsync(ddl); } catch { /* already present */ }
+      void column;
+    }
 
     await this.db.execAsync(`
       CREATE TABLE IF NOT EXISTS conversations (
@@ -317,10 +355,14 @@ class SQLiteService {
     try {
       await this.db.runAsync(
         `INSERT OR REPLACE INTO direct_messages
-         (id, local_id, from_user_id, to_user_id, content, status, reply_to_id, reply_to_text, created_at, synced)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         (id, local_id, from_user_id, to_user_id, content, status, reply_to_id, reply_to_text,
+media_url, media_type, media_name, media_size, forwarded, forward_count, created_at, synced)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [msg.id, msg.local_id, msg.from_user_id, msg.to_user_id, msg.content,
-         msg.status, msg.reply_to_id, msg.reply_to_text, msg.created_at, msg.synced]
+         msg.status, msg.reply_to_id, msg.reply_to_text,
+         msg.media_url ?? null, msg.media_type ?? null, msg.media_name ?? null, msg.media_size ?? null,
+         msg.forwarded ?? 0, msg.forward_count ?? 0,
+         msg.created_at, msg.synced]
       );
     } catch (error) {
       this.db = null;
@@ -408,19 +450,63 @@ class SQLiteService {
     }
   }
 
-  async updateMessageId(localId: string, serverId: string): Promise<void> {
+  async updateMessageId(
+    localId: string,
+    serverId: string,
+    serverMessage?: {
+      content?: string;
+      mediaUrl?: string | null;
+      mediaType?: 'image' | 'file' | null;
+      mediaName?: string | null;
+      mediaSize?: number | null;
+      forwarded?: boolean;
+      forwardCount?: number;
+    },
+  ): Promise<void> {
     if (!this.db) {
       const local = this.webMessages.find(m => m.local_id === localId || m.id === localId);
       if (!local) return;
       const existing = this.webMessages.find(m => m.id === serverId && m !== local);
       if (existing) this.webMessages = this.webMessages.filter(m => m !== local);
-      else Object.assign(local, { id: serverId, synced: 1, status: 'sent' });
+      else Object.assign(local, {
+        id: serverId,
+        synced: 1,
+        status: 'sent',
+        ...(serverMessage && {
+          content: serverMessage.content ?? local.content,
+          media_url: serverMessage.mediaUrl ?? local.media_url ?? null,
+          media_type: serverMessage.mediaType ?? local.media_type ?? null,
+          media_name: serverMessage.mediaName ?? local.media_name ?? null,
+          media_size: serverMessage.mediaSize ?? local.media_size ?? null,
+          forwarded: serverMessage.forwarded ? 1 : 0,
+          forward_count: serverMessage.forwardCount ?? local.forward_count ?? 0,
+        }),
+      });
       return;
     }
     await this.db.runAsync('DELETE FROM direct_messages WHERE id = ? AND local_id != ?', [serverId, localId]);
     await this.db.runAsync(
-      'UPDATE direct_messages SET id = ?, synced = 1, status = ? WHERE local_id = ?',
-      [serverId, 'sent', localId]
+      `UPDATE direct_messages
+       SET id = ?, synced = 1, status = ?,
+           content = COALESCE(?, content),
+           media_url = COALESCE(?, media_url),
+           media_type = COALESCE(?, media_type),
+           media_name = COALESCE(?, media_name),
+           media_size = COALESCE(?, media_size),
+           forwarded = COALESCE(?, forwarded),
+           forward_count = COALESCE(?, forward_count)
+       WHERE local_id = ?`,
+      [
+        serverId, 'sent',
+        serverMessage?.content ?? null,
+        serverMessage?.mediaUrl ?? null,
+        serverMessage?.mediaType ?? null,
+        serverMessage?.mediaName ?? null,
+        serverMessage?.mediaSize ?? null,
+        serverMessage?.forwarded === undefined ? null : (serverMessage.forwarded ? 1 : 0),
+        serverMessage?.forwardCount ?? null,
+        localId,
+      ]
     );
   }
 
@@ -509,6 +595,26 @@ class SQLiteService {
       `DELETE FROM direct_messages
        WHERE (from_user_id = ? AND to_user_id = ?) OR (from_user_id = ? AND to_user_id = ?)`,
       [userId, friendId, friendId, userId]
+    );
+  }
+
+  /** Remove one direct message locally, whether it still has a local ID or has synced. */
+  async deleteDirectMessage(messageId: string): Promise<void> {
+    if (!this.db) {
+      this.webMessages = this.webMessages.filter(
+        message => message.id !== messageId && message.local_id !== messageId,
+      );
+      this.webReactions.delete(messageId);
+      return;
+    }
+
+    await this.db.runAsync(
+      'DELETE FROM direct_messages WHERE id = ? OR local_id = ?',
+      [messageId, messageId],
+    );
+    await this.db.runAsync(
+      'DELETE FROM message_reactions WHERE message_id = ?',
+      [messageId],
     );
   }
 
@@ -609,6 +715,16 @@ class SQLiteService {
     );
   }
 
+  async setConversationsOffline(): Promise<void> {
+    if (!this.db) {
+      this.webConversations.forEach(conversation => {
+        conversation.is_online = 0;
+      });
+      return;
+    }
+    await this.db.runAsync('UPDATE conversations SET is_online = 0');
+  }
+
   async clearConversationUnread(friendId: string): Promise<void> {
     if (!this.db) {
       // In-memory storage for web
@@ -705,6 +821,7 @@ class SQLiteService {
     points?: number;
     isActive?: boolean;
     isCompleted?: boolean;
+    completedAt?: string;
     dueDate?: string;
     daysOfWeek?: number[];
     allDay?: boolean;
@@ -715,8 +832,8 @@ class SQLiteService {
     if (!this.db) return;
     await this.db.runAsync(
       `INSERT OR REPLACE INTO tasks
-       (id, title, description, task_type, room_id, points, is_active, is_completed, due_date, days_of_week, all_day, priority, bucket, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       (id, title, description, task_type, room_id, points, is_active, is_completed, completed_at, due_date, days_of_week, all_day, priority, bucket, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         task.id,
         task.title,
@@ -726,6 +843,7 @@ class SQLiteService {
         task.points ?? 10,
         task.isActive !== false ? 1 : 0,
         task.isCompleted ? 1 : 0,
+        task.completedAt || null,
         task.dueDate || null,
         task.daysOfWeek?.join(',') || null,
         task.allDay ? 1 : 0,
@@ -743,6 +861,11 @@ class SQLiteService {
     ) as Promise<any[]>;
   }
 
+  async deleteAllPersonalTasks(): Promise<void> {
+    if (!this.db) return;
+    await this.db.runAsync(`DELETE FROM tasks WHERE room_id = 'local'`);
+  }
+
   async updatePersonalTask(id: string, patch: Record<string, any>): Promise<void> {
     if (!this.db) return;
     // Build SET clause dynamically from the patch keys
@@ -753,6 +876,7 @@ class SQLiteService {
       points: 'points',
       isActive: 'is_active',
       isCompleted: 'is_completed',
+      completedAt: 'completed_at',
       dueDate: 'due_date',
       daysOfWeek: 'days_of_week',
       allDay: 'all_day',
@@ -791,14 +915,20 @@ class SQLiteService {
   async addReaction(messageId: string, emoji: string, userId: string): Promise<void> {
     if (!this.db) {
       const current = this.webReactions.get(messageId) || [];
-      if (!current.some(reaction => reaction.emoji === emoji && reaction.userId === userId)) {
-        this.webReactions.set(messageId, [...current, { emoji, userId }]);
-      }
+      const existing = current.find(reaction => reaction.userId === userId);
+      if (existing?.emoji === emoji) return;
+      this.webReactions.set(messageId, [
+        ...current.filter(reaction => reaction.userId !== userId),
+        { emoji, userId },
+      ]);
       return;
     }
-    // Use INSERT OR IGNORE to avoid race-created duplicates and rely on UNIQUE constraint
     await this.db.runAsync(
-      `INSERT OR IGNORE INTO message_reactions (message_id, emoji, user_id, count) VALUES (?, ?, ?, 1)`,
+      `DELETE FROM message_reactions WHERE message_id = ? AND user_id = ?`,
+      [messageId, userId]
+    );
+    await this.db.runAsync(
+      `INSERT INTO message_reactions (message_id, emoji, user_id, count) VALUES (?, ?, ?, 1)`,
       [messageId, emoji, userId]
     );
   }
@@ -865,18 +995,19 @@ class SQLiteService {
     console.log('✅ Migration complete');
   }
 
-  async clearAllData(): Promise<void> {
+  async clearAllData(options: { preserveTasks?: boolean } = {}): Promise<void> {
     if (!this.db) return;
-    await this.db.execAsync(`
-      DELETE FROM thread_messages;
-      DELETE FROM tasks;
-      DELETE FROM sync_queue;
-      DELETE FROM direct_messages;
-      DELETE FROM conversations;
-      DELETE FROM friends;
-      DELETE FROM message_reactions;
-      DELETE FROM blocked_users;
-    `);
+    const statements = [
+      'DELETE FROM thread_messages;',
+      options.preserveTasks ? '' : 'DELETE FROM tasks;',
+      'DELETE FROM sync_queue;',
+      'DELETE FROM direct_messages;',
+      'DELETE FROM conversations;',
+      'DELETE FROM friends;',
+      'DELETE FROM message_reactions;',
+      'DELETE FROM blocked_users;',
+    ].filter(Boolean);
+    await this.db.execAsync(statements.join('\n'));
     console.log('🗑️ All data cleared');
   }
 

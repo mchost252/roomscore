@@ -1,13 +1,14 @@
-﻿import Constants from 'expo-constants';
+import Constants from 'expo-constants';
 import { Platform } from 'react-native';
 
 // ==================== CONFIGURATION ====================
 // Set to true for local development, false for production
 const USE_LOCAL_DEV = true; // <-- CHANGE THIS to false when ready for production
 
-// Local server URL (emulator/simulator)
-const LOCAL_API_URL = 'http://192.168.1.145:5000';  // Physical device
-const LOCAL_SOCKET_URL = 'http://192.168.1.145:5000';
+// Local server URLs. Android Emulator reaches the host machine through 10.0.2.2.
+// Physical devices use the host LAN address below (also set via .env).
+const LOCAL_ANDROID_EMULATOR_URL = 'http://10.0.2.2:5000';
+const LOCAL_DEVICE_URL = 'http://192.168.1.145:5000';
 
 const LOCAL_WEB_URL = 'http://localhost:5000';  // Browser testing
 const LOCAL_WEB_SOCKET_URL = 'http://localhost:5000';
@@ -49,7 +50,9 @@ const getApiUrl = (): string => {
   if (envUrl) return envUrl;
   
   // Use local or production based on configuration
-  return USE_LOCAL_DEV ? LOCAL_API_URL : PROD_API_URL;
+  return USE_LOCAL_DEV
+    ? Platform.OS === 'android' ? LOCAL_ANDROID_EMULATOR_URL : LOCAL_DEVICE_URL
+    : PROD_API_URL;
 };
 
 // AI Agent URLs
@@ -71,7 +74,9 @@ const getSocketUrl = (): string => {
   if (envUrl) return envUrl;
   
   // Use local or production based on configuration
-  return USE_LOCAL_DEV ? LOCAL_SOCKET_URL : PROD_SOCKET_URL;
+  return USE_LOCAL_DEV
+    ? Platform.OS === 'android' ? LOCAL_ANDROID_EMULATOR_URL : LOCAL_DEVICE_URL
+    : PROD_SOCKET_URL;
 };
 
 const getAiUrl = (): string => {
@@ -98,6 +103,8 @@ export const CLOUDINARY_DELETE_URL = `https://api.cloudinary.com/v1_1/${CLOUDINA
 // Token storage keys
 export const TOKEN_KEY = 'auth_token';
 export const REFRESH_TOKEN_KEY = 'refresh_token';
+// Whether the last login asked to be remembered across app launches.
+export const REMEMBER_ME_KEY = 'auth_remember_me';
 
 // API endpoints
 export const API_ENDPOINTS = {
@@ -129,7 +136,6 @@ console.log('  - Environment:', USE_LOCAL_DEV ? 'LOCAL DEVELOPMENT' : 'PRODUCTIO
 console.log('  - API URL:', API_BASE_URL);
 console.log('  - Socket URL:', SOCKET_URL);
 console.log('  - Timeout:', API_TIMEOUT / 1000, 'seconds');
-
 
 
 

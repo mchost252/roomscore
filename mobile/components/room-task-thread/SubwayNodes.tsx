@@ -174,8 +174,9 @@ export const ProofNode: React.FC<{
   isOwner?: boolean;
   onVouch: (nodeId: string) => void;
   onApprove?: (nodeId: string) => void;
+  onLongPress?: (node: RoomTaskNode) => void;
   isLast?: boolean;
-}> = ({ node, currentUserId, isOwner, onVouch, onApprove, isLast }) => {
+}> = ({ node, currentUserId, isOwner, onVouch, onApprove, onLongPress, isLast }) => {
   const { isDark } = useTheme();
   const [timeLeft, setTimeLeft] = useState<string>('');
   
@@ -204,6 +205,7 @@ export const ProofNode: React.FC<{
 
   return (
     <SubwayTrack isLast={isLast} dotColor={lineColor} lineColor={lineColor} icon={isApproved ? "shield-checkmark" : "time"} isDark={isDark} alignRight={isMyProof}>
+      <TouchableOpacity activeOpacity={0.96} onLongPress={() => onLongPress?.(node)} disabled={!onLongPress}>
       <Animated.View entering={FadeIn.duration(400)} style={[
         styles.proofCard, 
         { 
@@ -290,6 +292,7 @@ export const ProofNode: React.FC<{
           </View>
         ) : null}
       </Animated.View>
+      </TouchableOpacity>
     </SubwayTrack>
   );
 };
@@ -299,8 +302,13 @@ export const ChatNode: React.FC<{
   node: RoomTaskNode & { isGroupStart?: boolean };
   isLast?: boolean;
   currentUserId?: string;
+  /** Scrolls to and flashes a quoted node. */
+  onJumpToReply?: (nodeId: string) => void;
+  /** Highlights this node while it is the jump target. */
+  highlighted?: boolean;
   onReply?: (node: RoomTaskNode) => void;
-}> = ({ node, isLast, currentUserId, onReply }) => {
+  onLongPress?: (node: RoomTaskNode) => void;
+}> = ({ node, isLast, currentUserId, onReply, onLongPress, onJumpToReply, highlighted }) => {
   const { isDark } = useTheme();
   const isMyMessage = node.userId === currentUserId || node.user?.id === currentUserId;
   const showHeader = node.isGroupStart !== false;
@@ -308,11 +316,18 @@ export const ChatNode: React.FC<{
   return (
     <SubwayTrack isLast={isLast} dotColor={isDark ? "rgba(255,255,255,0.2)" : "rgba(0,0,0,0.15)"} isDark={isDark} alignRight={isMyMessage}>
       <SwipeableRow onReply={() => onReply?.(node)} enabled={!!onReply}>
-      <Animated.View entering={FadeIn.duration(300)} style={[styles.chatCard, {
-        backgroundColor: isMyMessage 
+      <TouchableOpacity activeOpacity={0.96} onLongPress={() => onLongPress?.(node)} disabled={!onLongPress}>
+      {/* Flash tint marks the node a reply jumped to. */}
+      <Animated.View entering={FadeIn.duration(300)} style={[styles.chatCard, highlighted && {
+        backgroundColor: isDark ? 'rgba(99,102,241,0.34)' : 'rgba(99,102,241,0.22)',
+      }, {
+        backgroundColor: isMyMessage
           ? (isDark ? 'rgba(139,92,246,0.15)' : 'rgba(139,92,246,0.1)')
           : (isDark ? 'rgba(255,255,255,0.04)' : 'rgba(0,0,0,0.03)'),
         alignSelf: isMyMessage ? 'flex-end' : 'flex-start',
+        // Cap the width instead of stretching: a full-width own-message card
+        // ran all the way to the opposite edge and read as someone else's.
+        maxWidth: '86%',
         borderColor: isMyMessage ? 'rgba(139,92,246,0.3)' : 'transparent',
         borderWidth: isMyMessage ? 1 : 0,
         borderTopRightRadius: (isMyMessage && showHeader) ? 4 : 12,
@@ -331,21 +346,40 @@ export const ChatNode: React.FC<{
             <Text style={[styles.chatUsername, { color: isMyMessage ? '#a5b4fc' : (isDark ? '#fff' : '#0f172a') }]}>
               {isMyMessage ? 'Me' : (node.user?.username || 'User')}
             </Text>
-            <Text style={[styles.chatTime, { color: isDark ? 'rgba(255,255,255,0.3)' : 'rgba(15,23,42,0.3)' }]}>
-              {new Date(node.createdAt).toLocaleTimeString([], {hour: '2-digit', minute:'2-digit'})}
-            </Text>
           </View>
         )}
 
-        {!!node.replyToText && (
-          <View style={{ borderLeftWidth: 2, borderLeftColor: '#8b5cf6', borderRadius: 6, paddingHorizontal: 8, paddingVertical: 4, marginBottom: 6, backgroundColor: isDark ? 'rgba(139,92,246,0.1)' : 'rgba(139,92,246,0.06)' }}>
+        {/* Every message carries its own time, not just the first of a group. */}
+        <Text
+          style={[
+            styles.chatTime,
+            { color: isDark ? 'rgba(255,255,255,0.3)' : 'rgba(15,23,42,0.3)', textAlign: isMyMessage ? 'right' : 'left' },
+          ]}
+        >
+          {new Date(node.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+        </Text>
+
+        {/* Tapping the quoted strip jumps to that node and flashes it, matching the
+            chat screens. The message body itself stays inert. */}
+        {(!!node.replyToText || !!node.replyToId) && (
+          <TouchableOpacity
+            onPress={() => node.replyToId && onJumpToReply?.(node.replyToId)}
+            disabled={!node.replyToId || !onJumpToReply}
+            activeOpacity={0.6}
+            accessibilityRole="button"
+            accessibilityLabel={node.replyToId
+              ? 'Jump to the message being replied to'
+              : 'Reply preview'}
+            style={{ borderLeftWidth: 2, borderLeftColor: '#8b5cf6', borderRadius: 6, paddingHorizontal: 8, paddingVertical: 4, marginBottom: 6, backgroundColor: isDark ? 'rgba(139,92,246,0.1)' : 'rgba(139,92,246,0.06)' }}
+          >
             <Text style={{ fontSize: 11, fontWeight: '700', color: isDark ? '#c4b5fd' : '#6366f1' }} numberOfLines={1}>
               {node.replyToUsername || 'message'}
             </Text>
             <Text style={{ fontSize: 12, color: isDark ? 'rgba(255,255,255,0.5)' : 'rgba(0,0,0,0.45)' }} numberOfLines={1}>
-              {node.replyToText}
+              {/* A quoted photo has no text; label it instead of an empty line. */}
+              {node.replyToText || (node.replyToId ? 'Attachment' : '')}
             </Text>
-          </View>
+          </TouchableOpacity>
         )}
 
         {node.mediaUrl && (
@@ -358,6 +392,7 @@ export const ChatNode: React.FC<{
           <Text style={[styles.chatText, { color: isDark ? 'rgba(255,255,255,0.85)' : 'rgba(15,23,42,0.85)' }]}>{node.caption || node.content}</Text>
         ) : null}
       </Animated.View>
+      </TouchableOpacity>
       </SwipeableRow>
     </SubwayTrack>
   );
@@ -398,7 +433,7 @@ const styles = StyleSheet.create({
   trackLine: { position: 'absolute', top: 0, bottom: -12, width: 2, opacity: 0.6 },
   trackDot: { width: 18, height: 18, borderRadius: 9, borderWidth: 2, alignItems: 'center', justifyContent: 'center', marginTop: 12, zIndex: 2 },
   trackIcon: { marginTop: 0 },
-  trackContent: { flex: 1, paddingRight: 16 },
+  trackContent: { flex: 1, minWidth: 0, paddingRight: 16 },
 
   // Hero Brief (Compact)
   heroCard: { borderRadius: 10, paddingHorizontal: 14, paddingVertical: 12, borderWidth: 1, marginHorizontal: 16, marginBottom: 8 },
@@ -442,11 +477,26 @@ const styles = StyleSheet.create({
   vouchBtnText: { fontSize: 11, fontWeight: '700' },
 
   // Chat Node
-  chatCard: { borderRadius: 12, padding: 12, marginTop: 4, maxWidth: '95%' },
+  chatCard: {
+    borderRadius: 12,
+    paddingHorizontal: 12,
+    paddingTop: 12,
+    paddingBottom: 13,
+    marginTop: 4,
+    maxWidth: '95%',
+    minWidth: 0,
+  },
   chatHeader: { flexDirection: 'row', alignItems: 'center', gap: 6, marginBottom: 3 },
   chatUsername: { fontSize: 11, fontWeight: '700', color: '#a5b4fc' },
-  chatTime: { fontSize: 9 },
-  chatText: { fontSize: 13, lineHeight: 18 },
+  // Sits under the body text so it reads as the message's own stamp rather
+  // than part of the author line.
+  chatTime: { fontSize: 9, marginTop: 4 },
+  chatText: {
+    fontSize: 13,
+    lineHeight: 19,
+    flexShrink: 1,
+    includeFontPadding: false,
+  },
 
   // Proof Node - user own proof gets max width
   proofCardOwn: { maxWidth: '75%' },

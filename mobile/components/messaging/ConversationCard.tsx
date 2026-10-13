@@ -24,7 +24,9 @@ const VIOLET_ACCENT = '#8b5cf6';
 interface ConversationCardProps {
   conversation: LocalConversation;
   isDark: boolean;
+  isTyping?: boolean;
   onPress: () => void;
+  onAvatarPress?: () => void;
   onLongPress?: () => void;
   onDelete?: () => void;
 }
@@ -48,7 +50,7 @@ function getInitials(name: string): string {
   return name.charAt(0).toUpperCase();
 }
 
-function ConversationCard({ conversation, isDark, onPress, onLongPress, onDelete }: ConversationCardProps) {
+function ConversationCard({ conversation, isDark, isTyping = false, onPress, onAvatarPress, onLongPress, onDelete }: ConversationCardProps) {
   const { colors } = useTheme();
   const hasUnread = conversation.unread_count > 0;
   const isOnline = conversation.is_online === 1;
@@ -124,7 +126,14 @@ function ConversationCard({ conversation, isDark, onPress, onLongPress, onDelete
             style={[styles.card, { borderBottomColor: divider }]}
           >
             {/* Avatar */}
-            <View style={styles.avatarWrap}>
+            <TouchableOpacity
+              onPress={onAvatarPress}
+              disabled={!onAvatarPress}
+              activeOpacity={0.75}
+              style={styles.avatarWrap}
+              accessibilityRole={onAvatarPress ? 'button' : undefined}
+              accessibilityLabel={onAvatarPress ? `View ${conversation.username}'s profile photo` : undefined}
+            >
               {conversation.avatar ? (
                 <Image source={{ uri: conversation.avatar }} style={styles.avatar} />
               ) : (
@@ -136,11 +145,11 @@ function ConversationCard({ conversation, isDark, onPress, onLongPress, onDelete
                 </LinearGradient>
               )}
               {isOnline && !isPending && (
-                <View style={[styles.onlineRing, { borderColor: colors.bg }]}>
-                  <View style={styles.onlineDot} />
-                </View>
+              <View style={[styles.onlineRing, { borderColor: colors.bg }]}>
+                <View style={styles.onlineDot} />
+              </View>
               )}
-            </View>
+            </TouchableOpacity>
 
             {/* Content */}
             <View style={styles.contentCol}>
@@ -190,7 +199,9 @@ function ConversationCard({ conversation, isDark, onPress, onLongPress, onDelete
                     style={[
                       styles.preview,
                       {
-                        color: hasUnread
+                        color: isTyping
+                          ? ACCENT_COLOR
+                          : hasUnread
                           ? isDark ? 'rgba(255,255,255,0.75)' : 'rgba(0,0,0,0.7)'
                           : subtextColor,
                       },
@@ -198,7 +209,7 @@ function ConversationCard({ conversation, isDark, onPress, onLongPress, onDelete
                     ]}
                     numberOfLines={1}
                   >
-                    {conversation.last_message || 'Start a conversation'}
+                    {isTyping ? 'typing…' : conversation.last_message || 'Start a conversation'}
                   </Text>
                 )}
 

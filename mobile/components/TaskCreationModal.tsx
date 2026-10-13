@@ -14,6 +14,7 @@ import { Ionicons } from '@expo/vector-icons';
 import { useTheme } from '../context/ThemeContext';
 import type { Task } from '../types/room';
 import KriosDatePicker from './KriosDatePicker';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 interface TaskCreationModalProps {
   visible: boolean;
@@ -40,6 +41,7 @@ export function TaskCreationModal({
   taskData,
 }: TaskCreationModalProps) {
   const { colors, isDark } = useTheme();
+  const insets = useSafeAreaInsets();
   const [title, setTitle] = useState('');
   const [description, setDescription] = useState('');
   const [points, setPoints] = useState('10');
@@ -153,6 +155,7 @@ export function TaskCreationModal({
             {
               backgroundColor: sheetBg,
               borderColor: colors.borderColor,
+              paddingBottom: Math.max(insets.bottom, 16),
             },
           ]}
         >

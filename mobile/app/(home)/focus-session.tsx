@@ -2,18 +2,19 @@ import React, { useState, useEffect, useCallback, useRef } from 'react';
 import {
   View, Text, TouchableOpacity, StyleSheet, StatusBar,
   Dimensions, ScrollView, Modal, TextInput, ImageBackground,
-  Image, Platform, ActivityIndicator,
+  Platform, ActivityIndicator, BackHandler
 } from 'react-native';
 import { useLocalSearchParams, useRouter } from 'expo-router';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
 import { LinearGradient } from 'expo-linear-gradient';
-import { BlurView } from 'expo-blur';
+import { BlurView, type BlurViewProps } from 'expo-blur';
 import Animated, {
-  useSharedValue, useAnimatedStyle, withSpring, withTiming,
+  useSharedValue, useAnimatedStyle, withTiming,
   interpolate, Extrapolation, runOnJS,
 } from 'react-native-reanimated';
-import * as Haptics from 'expo-haptics';
+import * as Haptics from '../../utils/haptics';
+import * as DocumentPicker from 'expo-document-picker';
 import { useFocusTimer } from '../../hooks/useFocusTimer';
 import CircularProgress from '../../components/ui/CircularProgress';
 import ConfettiCelebration from '../../components/ConfettiCelebration';
@@ -30,13 +31,22 @@ try {
   if (Platform.OS !== 'web') ImagePicker = require('expo-image-picker');
 } catch {}
 
-const { width: W, height: H } = Dimensions.get('window');
+const W = Dimensions.get('window').width;
+const H = Dimensions.get('screen').height;
+
+// Android's BlurView is a FLAT TINT by default (experimentalBlurMethod 'none')
+// — no actual blur, which is why glass surfaces looked unblurred on mobile.
+// Enable the real native blur and lower the reduction factor so strength
+// reads closer to iOS instead of being divided down to almost nothing.
+const androidGlass: BlurViewProps = Platform.OS === 'android'
+  ? { experimentalBlurMethod: 'dimezisBlurView', blurReductionFactor: 2 }
+  : {};
 
 // ── Mini pill dimensions ──
-const MINI_W = W - 32;
-const MINI_H = 72;
-const MINI_BOTTOM = 40;
-const MINI_RADIUS = 22;
+const MINI_W = 80;
+const MINI_H = 80;
+const MINI_BOTTOM = 110;
+const MINI_RADIUS = 40;
 
 // ── Background presets ──
 const BG_PRESETS: { id: string; name: string; image: any; accent: string; rotate: boolean; cat: 'ambient' | 'nature' }[] = [
@@ -107,6 +117,19 @@ export default function FocusSessionScreen() {
     return () => { focusSoundService.stop(); };
   }, []);
 
+  // Hardware back button handler for Android
+  useEffect(() => {
+    const onBackPress = () => {
+      if (screenState === 'active' || screenState === 'paused') {
+        confirmStop();
+        return true; // prevent default back
+      }
+      return false; // let default handle it
+    };
+    const subscription = BackHandler.addEventListener('hardwareBackPress', onBackPress);
+    return () => subscription.remove();
+  }, [screenState]);
+
   useEffect(() => {
     if (timer.state === 'completed' && screenState === 'active') handleComplete();
   }, [timer.state]);
@@ -148,12 +171,14 @@ export default function FocusSessionScreen() {
   const minimize = useCallback(() => {
     if (Platform.OS !== 'web') Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
     setIsMinimized(true); // set immediately so pointerEvents switches before animation
-    minimizeProgress.value = withSpring(1, { damping: 20, stiffness: 160 });
-  }, []);
+    minimizeProgress.value = withTiming(1, { duration: 250 });
+    // Glass toast now appears every time it collapses, not just on tap.
+    showToast('Finish or end the session to navigate the app 🔒');
+  }, [showToast]);
 
   const expand = useCallback(() => {
     if (Platform.OS !== 'web') Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
-    minimizeProgress.value = withSpring(0, { damping: 20, stiffness: 160 }, () => {
+    minimizeProgress.value = withTiming(0, { duration: 250 }, () => {
       runOnJS(setIsMinimized)(false); // only unblock touches after fully expanded
     });
   }, []);
@@ -171,12 +196,18 @@ export default function FocusSessionScreen() {
     const p = minimizeProgress.value;
     return {
       position: 'absolute',
+      backgroundColor: '#050514', // Solid base so you don't see the home screen while the background image loads
       top: interpolate(p, [0, 1], [0, H - MINI_H - MINI_BOTTOM], Extrapolation.CLAMP),
-      left: interpolate(p, [0, 1], [0, 16], Extrapolation.CLAMP),
+      left: interpolate(p, [0, 1], [0, W - MINI_W - 20], Extrapolation.CLAMP),
       width: interpolate(p, [0, 1], [W, MINI_W], Extrapolation.CLAMP),
       height: interpolate(p, [0, 1], [H, MINI_H], Extrapolation.CLAMP),
       borderRadius: interpolate(p, [0, 1], [0, MINI_RADIUS], Extrapolation.CLAMP),
       overflow: 'hidden',
+      elevation: interpolate(p, [0, 1], [0, 8]),
+      shadowColor: '#000',
+      shadowOffset: { width: 0, height: 4 },
+      shadowOpacity: interpolate(p, [0, 1], [0, 0.3]),
+      shadowRadius: interpolate(p, [0, 1], [0, 8]),
     };
   });
 
@@ -246,7 +277,7 @@ export default function FocusSessionScreen() {
       }
     } catch {}
 
-    await focusSoundService.fadeOut(1000);
+    focusSoundService.fadeOut(1000).catch(() => {});
     setShowConfetti(true);
     if (isMinimized) expand();
   };
@@ -292,21 +323,21 @@ export default function FocusSessionScreen() {
   };
 
   const pickCustomSound = async () => {
-    if (!ImagePicker) { showToast('Not supported on this platform'); return; }
-    const perm = await ImagePicker.requestMediaLibraryPermissionsAsync();
-    if (!perm.granted) { showToast('Media access required'); return; }
-    // Use launchImageLibraryAsync with All type — picks audio on Android
-    const result = await ImagePicker.launchImageLibraryAsync({
-      mediaTypes: ImagePicker.MediaTypeOptions.All,
-      quality: 1,
-    });
-    if (!result.canceled && result.assets?.[0]?.uri) {
-      const uri = result.assets[0].uri;
-      const name = uri.split('/').pop()?.replace(/\.[^.]+$/, '') || 'Custom Sound';
-      const custom = await focusSoundService.addCustomSound(uri, name);
+    try {
+      const result = await DocumentPicker.getDocumentAsync({
+        type: 'audio/*',
+        copyToCacheDirectory: true,
+        multiple: false,
+      });
+      const asset = result.canceled ? undefined : result.assets?.[0];
+      if (!asset?.uri) return;
+      const name = asset.name?.replace(/\.[^.]+$/, '') || 'Custom Sound';
+      const custom = await focusSoundService.addCustomSound(asset.uri, name);
       setSounds(focusSoundService.getAllSounds());
-      selectSound(custom.id);
+      await selectSound(custom.id);
       setShowSoundPicker(false);
+    } catch {
+      showToast('Could not open that audio file.');
     }
   };
 
@@ -339,7 +370,7 @@ export default function FocusSessionScreen() {
   const renderBgPicker = () => (
     <Modal visible={showBgPicker} transparent animationType="slide">
       <View style={s.modalOverlay}>
-        <BlurView intensity={40} tint="dark" style={s.sheet}>
+         <BlurView intensity={40} tint="dark" {...androidGlass} style={[s.sheet, { paddingBottom: Math.max(insets.bottom, 24) }]}>
           <View style={s.sheetHandle} />
           <View style={s.sheetHeader}>
             <TouchableOpacity onPress={() => setShowBgPicker(false)}>
@@ -353,9 +384,13 @@ export default function FocusSessionScreen() {
 
           {/* Tab bar */}
           <View style={s.tabRow}>
-            {(['Ambient', 'Nature'] as BgTab[]).map(t => (
-              <TouchableOpacity key={t} onPress={() => setBgTab(t)}
-                style={[s.tabPill, bgTab === t && s.tabPillActive]}>
+             {(['Ambient', 'Nature'] as BgTab[]).map(t => (
+               <TouchableOpacity
+                 key={t}
+                 accessibilityRole="button"
+                 accessibilityState={{ selected: bgTab === t }}
+                 onPress={() => setBgTab(t)}
+                 style={[s.tabPill, bgTab === t && s.tabPillActive]}>
                 <Text style={[s.tabPillTxt, bgTab === t && { color: '#fff' }]}>{t}</Text>
               </TouchableOpacity>
             ))}
@@ -369,17 +404,26 @@ export default function FocusSessionScreen() {
               resizeMode="cover"
             />
             <LinearGradient colors={['transparent', 'rgba(0,0,0,0.5)']} style={StyleSheet.absoluteFill} />
-            <View style={s.bgPreviewCheck}>
-              <Ionicons name="checkmark" size={16} color="#fff" />
-            </View>
+             <View style={s.bgPreviewMeta}>
+               <Text style={s.bgPreviewName}>{customBgUri ? 'Custom background' : bg.name}</Text>
+               <Text style={s.bgPreviewHint}>Preview</Text>
+             </View>
+             <View style={s.bgPreviewCheck}>
+               <Ionicons name="checkmark" size={16} color="#fff" />
+             </View>
           </View>
 
           {/* Thumbnails */}
           <ScrollView horizontal showsHorizontalScrollIndicator={false}
             contentContainerStyle={s.bgThumbRow}>
-            {BG_PRESETS.filter(item => (bgTab === 'Ambient' ? item.cat === 'ambient' : item.cat === 'nature')).map(item => (
-              <TouchableOpacity key={item.id} onPress={() => { setBg(item); setCustomBgUri(null); }}
-                style={[s.bgThumb, bg.id === item.id && !customBgUri && s.bgThumbActive]}>
+             {BG_PRESETS.filter(item => (bgTab === 'Ambient' ? item.cat === 'ambient' : item.cat === 'nature')).map(item => (
+               <TouchableOpacity
+                 key={item.id}
+                 accessibilityRole="button"
+                 accessibilityLabel={`${item.name} background`}
+                 accessibilityState={{ selected: bg.id === item.id && !customBgUri }}
+                 onPress={() => { setBg(item); setCustomBgUri(null); }}
+                 style={[s.bgThumb, bg.id === item.id && !customBgUri && s.bgThumbActive]}>
                 <ImageBackground source={item.image} style={StyleSheet.absoluteFill} resizeMode="cover" />
                 <LinearGradient colors={['transparent', 'rgba(0,0,0,0.6)']} style={StyleSheet.absoluteFill} />
                 <Text style={s.bgThumbName}>{item.name}</Text>
@@ -389,7 +433,7 @@ export default function FocusSessionScreen() {
               </TouchableOpacity>
             ))}
             {/* Custom upload */}
-            <TouchableOpacity onPress={pickCustomBg} style={s.bgThumbAdd}>
+             <TouchableOpacity accessibilityRole="button" accessibilityLabel="Choose a custom background" onPress={pickCustomBg} style={s.bgThumbAdd}>
               <Ionicons name="add" size={24} color="rgba(255,255,255,0.6)" />
               <Text style={s.bgThumbName}>Custom</Text>
             </TouchableOpacity>
@@ -403,7 +447,7 @@ export default function FocusSessionScreen() {
   const renderSoundPicker = () => (
     <Modal visible={showSoundPicker} transparent animationType="slide">
       <View style={s.modalOverlay}>
-        <BlurView intensity={40} tint="dark" style={s.sheet}>
+         <BlurView intensity={40} tint="dark" {...androidGlass} style={[s.sheet, { paddingBottom: Math.max(insets.bottom, 24) }]}>
           <View style={s.sheetHandle} />
           <View style={s.sheetHeader}>
             <TouchableOpacity onPress={() => setShowSoundPicker(false)}>
@@ -417,22 +461,30 @@ export default function FocusSessionScreen() {
 
           {/* Tabs */}
           <View style={s.tabRow}>
-            {(['All', 'Nature', 'Lo-fi'] as SoundTab[]).map(t => (
-              <TouchableOpacity key={t} onPress={() => setSoundTab(t)}
-                style={[s.tabPill, soundTab === t && s.tabPillActive]}>
+             {(['All', 'Nature', 'Lo-fi'] as SoundTab[]).map(t => (
+               <TouchableOpacity
+                 key={t}
+                 accessibilityRole="button"
+                 accessibilityState={{ selected: soundTab === t }}
+                 onPress={() => setSoundTab(t)}
+                 style={[s.tabPill, soundTab === t && s.tabPillActive]}>
                 <Text style={[s.tabPillTxt, soundTab === t && { color: '#fff' }]}>{t}</Text>
               </TouchableOpacity>
             ))}
           </View>
 
           {/* Sound list */}
-          <ScrollView style={{ flex: 1 }} showsVerticalScrollIndicator={false}>
-            {filteredSounds.map(snd => (
-              <TouchableOpacity key={snd.id} onPress={() => selectSound(snd.id)}
-                style={[s.soundRow, currentSoundId === snd.id && s.soundRowActive]}>
-                <View style={[s.soundIcon, { backgroundColor: currentSoundId === snd.id ? '#6366f1' : 'rgba(255,255,255,0.08)' }]}>
-                  <Text style={{ fontSize: 16 }}>{snd.icon}</Text>
-                </View>
+          <ScrollView style={{ maxHeight: H * 0.38 }} showsVerticalScrollIndicator={false}>
+             {filteredSounds.map(snd => (
+               <TouchableOpacity
+                 key={snd.id}
+                 accessibilityRole="button"
+                 accessibilityState={{ selected: currentSoundId === snd.id }}
+                 onPress={() => selectSound(snd.id)}
+                 style={[s.soundRow, currentSoundId === snd.id && s.soundRowActive]}>
+                 <View style={[s.soundIcon, { backgroundColor: currentSoundId === snd.id ? '#6366f1' : 'rgba(255,255,255,0.08)' }]}>
+                   <Ionicons name={snd.icon as any} size={20} color={currentSoundId === snd.id ? '#fff' : 'rgba(255,255,255,0.65)'} />
+                 </View>
                 <View style={{ flex: 1 }}>
                   <Text style={s.soundName}>{snd.name}</Text>
                   <Text style={s.soundDesc}>{snd.description}</Text>
@@ -448,7 +500,7 @@ export default function FocusSessionScreen() {
               </TouchableOpacity>
             ))}
             {/* Add custom sound */}
-            <TouchableOpacity onPress={pickCustomSound} style={s.soundAddRow}>
+             <TouchableOpacity accessibilityRole="button" accessibilityLabel="Choose a custom sound" onPress={pickCustomSound} style={s.soundAddRow}>
               <View style={s.soundIcon}>
                 <Ionicons name="add" size={18} color="rgba(255,255,255,0.6)" />
               </View>
@@ -459,20 +511,26 @@ export default function FocusSessionScreen() {
           {/* Volume slider */}
           <View style={s.volRow}>
             <Ionicons name="volume-low" size={16} color="rgba(255,255,255,0.4)" />
-            <View style={s.volTrack}
-              onStartShouldSetResponder={() => true}
-              onMoveShouldSetResponder={() => true}
-              onResponderGrant={(e: any) => {
-                const v: number = Math.max(0, Math.min(1, e.nativeEvent.locationX / (W - 80)));
-                setVolume(v); focusSoundService.setVolume(v);
-              }}
-              onResponderMove={(e: any) => {
-                const v: number = Math.max(0, Math.min(1, e.nativeEvent.locationX / (W - 80)));
-                setVolume(v); focusSoundService.setVolume(v);
-              }}
-            >
-              <View style={[s.volFill, { width: `${Math.round(volume * 100)}%` }]} />
-            </View>
+             <View style={s.volTrack}
+               accessibilityRole="adjustable"
+               accessibilityLabel="Sound volume"
+               accessibilityValue={{ min: 0, max: 100, now: Math.round(volume * 100) }}
+               onStartShouldSetResponder={() => true}
+               onMoveShouldSetResponder={() => true}
+               onResponderGrant={(e: any) => {
+                 const v: number = Math.max(0, Math.min(1, e.nativeEvent.locationX / (W - 80)));
+                 setVolume(v); focusSoundService.setVolume(v);
+               }}
+               onResponderMove={(e: any) => {
+                 const v: number = Math.max(0, Math.min(1, e.nativeEvent.locationX / (W - 80)));
+                 setVolume(v); focusSoundService.setVolume(v);
+               }}
+             >
+               <View style={s.volRail}>
+                 <View style={[s.volFill, { width: `${Math.round(volume * 100)}%` }]} />
+                 <View style={[s.volThumb, { left: `${Math.round(volume * 100)}%` }]} />
+               </View>
+             </View>
             <Ionicons name="volume-high" size={16} color="rgba(255,255,255,0.4)" />
           </View>
         </BlurView>
@@ -556,7 +614,7 @@ export default function FocusSessionScreen() {
           </View>
 
           {/* Summary */}
-          <BlurView intensity={30} tint="dark" style={s.card}>
+          <BlurView intensity={30} tint="dark" {...androidGlass} style={s.card}>
             <View style={s.cardHeader}>
               <Ionicons name="bar-chart" size={14} color="#818cf8" />
               <Text style={s.cardTitle}>Session Summary</Text>
@@ -587,7 +645,7 @@ export default function FocusSessionScreen() {
           )}
 
           {/* What's Next */}
-          <BlurView intensity={30} tint="dark" style={[s.card, { marginTop: 14 }]}>
+          <BlurView intensity={30} tint="dark" {...androidGlass} style={[s.card, { marginTop: 14 }]}>
             <View style={s.cardHeader}>
               <Ionicons name="compass" size={14} color="#818cf8" />
               <Text style={s.cardTitle}>What's Next?</Text>
@@ -615,7 +673,7 @@ export default function FocusSessionScreen() {
 
           <TouchableOpacity style={[s.primaryBtn, { backgroundColor: '#6366f1', marginTop: 10 }]} onPress={() => router.back()}>
             <Ionicons name="home-outline" size={16} color="#fff" />
-            <Text style={s.primaryBtnTxt}>Back to Room</Text>
+            <Text style={s.primaryBtnTxt}>Back to Home</Text>
           </TouchableOpacity>
       </View>
     </Animated.View>
@@ -624,7 +682,7 @@ export default function FocusSessionScreen() {
   // ── Active / Paused Screen ──
   const renderActive = () => (
     <Animated.View style={fullContentStyle}>
-      <View style={[s.safe, { paddingTop: insets.top + 10, paddingBottom: insets.bottom + 16 }]}>
+      <View style={[s.safe, { paddingTop: insets.top + 10, paddingBottom: 0 }]}>
         {/* Header */}
         <View style={s.header}>
           <TouchableOpacity onPress={confirmStop} style={s.hdrBtn}>
@@ -664,7 +722,7 @@ export default function FocusSessionScreen() {
           {/* Stats summary card — lives inside the timer group so the pair
               centers together, tucked onto the ring's lower edge */}
           <View style={s.statsRowWrap}>
-          <BlurView intensity={40} tint="dark" style={s.statsCard}>
+          <BlurView intensity={85} tint="dark" {...androidGlass} style={s.statsCard}>
             <View style={s.statItem}>
               <Ionicons name="trending-up-outline" size={18} color="#a78bfa" />
               <View style={s.statTextWrap}>
@@ -693,8 +751,18 @@ export default function FocusSessionScreen() {
         </View>
 
         {/* Bottom rounded action bar */}
-        <View style={{ width: '100%', alignItems: 'center', justifyContent: 'flex-end', paddingHorizontal: 16 }}>
-          <BlurView intensity={40} tint="dark" style={s.bottomBar}>
+        <View style={{ width: '100%', alignItems: 'center', justifyContent: 'flex-end' }}>
+
+          {/* Focus mode footer moved ABOVE the tab bar */}
+          <View style={[s.focusLockRow, { marginBottom: 20 }]}>
+            <Ionicons name="lock-closed-outline" size={12} color="rgba(255,255,255,0.4)" />
+            <View>
+              <Text style={s.focusLockTxt}>Focus mode is on</Text>
+              <Text style={[s.focusLockTxt, { color: 'rgba(255,255,255,0.35)' }]}>Notifications are paused</Text>
+            </View>
+          </View>
+
+          <BlurView intensity={75} tint="dark" {...androidGlass} style={[s.bottomBar, { paddingBottom: Math.max(insets.bottom, 12), paddingTop: 12 }]}>
             <View style={s.bottomBarInner}>
               <TouchableOpacity style={s.bottomActionBtn} onPress={() => setShowBgPicker(true)}>
                 <View style={s.bottomActionIcon}><Ionicons name="image-outline" size={18} color="#fff" /></View>
@@ -722,13 +790,6 @@ export default function FocusSessionScreen() {
                 <Text style={s.bottomActionLabel} numberOfLines={1}>{screenState === 'paused' ? 'Resume' : 'Pause'}</Text>
               </TouchableOpacity>
 
-              <TouchableOpacity style={s.bottomActionBtn}
-                onPress={() => showToast('AI Assist is unavailable during sessions. Visit the home screen to chat with Krios.') }>
-                <View style={s.bottomActionIcon}><Ionicons name="sparkles-outline" size={18} color="#fff" /></View>
-                <Text style={s.bottomActionLabel} numberOfLines={1}>AI Assist</Text>
-                <View style={s.betaPill}><Text style={s.betaTxt}>Beta</Text></View>
-              </TouchableOpacity>
-
               <TouchableOpacity style={s.bottomActionBtn} onPress={confirmStop}>
                 <View style={[s.bottomActionIcon, { backgroundColor: 'rgba(239,68,68,0.15)' }]}>
                   <Ionicons name="stop" size={18} color="#ef4444" />
@@ -737,15 +798,6 @@ export default function FocusSessionScreen() {
               </TouchableOpacity>
             </View>
           </BlurView>
-
-          {/* Focus mode footer */}
-          <View style={s.focusLockRow}>
-            <Ionicons name="lock-closed-outline" size={12} color="rgba(255,255,255,0.4)" />
-            <View>
-              <Text style={s.focusLockTxt}>Focus mode is on</Text>
-              <Text style={[s.focusLockTxt, { color: 'rgba(255,255,255,0.35)' }]}>Notifications are paused</Text>
-            </View>
-          </View>
         </View>
 
       </View>
@@ -755,16 +807,20 @@ export default function FocusSessionScreen() {
   // ── Minimized pill content ──
   const renderMiniPill = () => (
     <Animated.View style={[StyleSheet.absoluteFill, miniContentStyle]}>
-      <BlurView intensity={60} tint="dark" style={StyleSheet.absoluteFill} />
+      <BlurView intensity={75} tint="dark" {...androidGlass} style={StyleSheet.absoluteFill} />
       <TouchableOpacity style={s.miniInner} onPress={expand} activeOpacity={0.9}>
-        <View style={{ flex: 1 }}>
-          <Text style={s.miniTimer}>{timer.timeDisplay}</Text>
-          <Text style={s.miniSub}>Focus. Learn. Grow.</Text>
-        </View>
-        <TouchableOpacity onPress={screenState === 'paused' ? handleResume : handlePause}
-          style={s.miniPauseBtn} hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}>
-          <Ionicons name={screenState === 'paused' ? 'play' : 'pause'} size={18} color="#fff" />
-        </TouchableOpacity>
+        <CircularProgress
+          size={MINI_W - 14}
+          strokeWidth={4.5}
+          progress={timer.progress}
+          timeDisplay={timer.timeDisplay}
+          mini
+        />
+        {screenState === 'paused' && (
+          <View style={s.miniPauseOverlay}>
+            <Ionicons name="pause" size={24} color="#fff" />
+          </View>
+        )}
       </TouchableOpacity>
     </Animated.View>
   );
@@ -772,10 +828,19 @@ export default function FocusSessionScreen() {
 
   // ════════════════════════════════════════ RENDER ════════════════════════════════════════
   return (
-    <Modal visible transparent animationType="none" statusBarTranslucent onRequestClose={handleStop}>
+    <View style={{ flex: 1 }}>
       <StatusBar barStyle="light-content" translucent backgroundColor="transparent" />
       {/* Transparent root — lets the app show through when pill is minimized */}
-      <View style={{ flex: 1, backgroundColor: 'transparent' }}>
+      <TouchableOpacity
+        activeOpacity={1}
+        style={{ flex: 1, backgroundColor: 'transparent' }}
+        onPress={() => {
+          if (isMinimized) {
+            if (Platform.OS !== 'web') Haptics.notificationAsync(Haptics.NotificationFeedbackType.Warning);
+            showToast("Finish or end the session to navigate the app 🔒");
+          }
+        }}
+      >
 
       <Animated.View style={containerStyle}>
         {/* Background */}
@@ -807,10 +872,10 @@ export default function FocusSessionScreen() {
         onCancel={() => setShowStopConfirm(false)}
       />
 
-      {/* Toast */}
+      {/* Toast — always shown when collapsed (and on tap) as a glass card */}
       {toast && (
-        <View style={s.toast} pointerEvents="none">
-          <BlurView intensity={50} tint="dark" style={s.toastInner}>
+        <View style={[s.toast, isMinimized && { bottom: 200 }]} pointerEvents="none">
+          <BlurView intensity={60} tint="dark" {...androidGlass} style={s.toastInner}>
             <Text style={s.toastTxt}>{toast}</Text>
           </BlurView>
         </View>
@@ -818,8 +883,8 @@ export default function FocusSessionScreen() {
 
       {renderBgPicker()}
       {renderSoundPicker()}
-      </View>
-    </Modal>
+      </TouchableOpacity>
+    </View>
   );
 }
 
@@ -858,8 +923,8 @@ const s = StyleSheet.create({
   pauseInner: { width: 46, height: 46, borderRadius: 23, alignItems: 'center', justifyContent: 'center', shadowColor: '#8b5cf6', shadowOffset: { width: 0, height: 4 }, shadowOpacity: 0.6, shadowRadius: 12, elevation: 8 },
 
   // Stats summary (below timer)
-  statsRowWrap: { width: W, alignItems: 'center', marginTop: -32, marginBottom: 10, zIndex: 5 },
-  statsCard: { width: W * 0.88, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingVertical: 8, paddingHorizontal: 14, borderRadius: 22, borderWidth: 1, borderColor: 'rgba(255,255,255,0.08)', backgroundColor: 'rgba(255,255,255,0.03)' },
+  statsRowWrap: { width: W, alignItems: 'center', marginTop: -46, marginBottom: 10, zIndex: 5 },
+  statsCard: { width: W * 0.88, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingVertical: 8, paddingHorizontal: 14, borderRadius: 22, borderWidth: 1, borderColor: 'rgba(255,255,255,0.12)', backgroundColor: Platform.OS === 'android' ? 'rgba(15,15,35,0.92)' : 'rgba(255,255,255,0.05)' },
   statItem: { flexDirection: 'row', alignItems: 'center', flex: 1, minWidth: 0 },
   statTextWrap: { marginLeft: 8, flex: 1, minWidth: 0, alignItems: 'center' },
   statDivider: { width: 1, height: 36, backgroundColor: 'rgba(255,255,255,0.06)', marginHorizontal: 8 },
@@ -867,24 +932,20 @@ const s = StyleSheet.create({
   statLabel: { color: 'rgba(255,255,255,0.55)', fontSize: 10.5, flexShrink: 1, lineHeight: 14, textAlign: 'center' },
 
   // Bottom rounded action bar (inset floating card, pause overlaps the top edge)
-  bottomBar: { width: W - 32, paddingVertical: 8, paddingHorizontal: 10, borderRadius: 24, borderWidth: 1, borderColor: 'rgba(255,255,255,0.08)', overflow: 'hidden', backgroundColor: 'rgba(8, 12, 28, 0.45)' },
-  bottomBarInner: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 2, paddingHorizontal: 8 },
-  bottomActionBtn: { alignItems: 'center', flex: 1, minWidth: 0 },
-  bottomActionIcon: { width: 32, height: 32, borderRadius: 10, backgroundColor: 'rgba(255,255,255,0.02)', alignItems: 'center', justifyContent: 'center', borderWidth: 1, borderColor: 'rgba(255,255,255,0.06)' },
-  bottomActionLabel: { color: 'rgba(255,255,255,0.6)', fontSize: 9.5, marginTop: 4, textAlign: 'center' },
-  bottomActionCenterBtn: { alignItems: 'center', width: 76 },
+  bottomBar: { width: W, borderTopLeftRadius: 32, borderTopRightRadius: 32, borderWidth: 1, borderColor: 'rgba(255,255,255,0.08)', overflow: 'hidden', backgroundColor: 'rgba(5, 8, 20, 0.55)', borderBottomWidth: 0 },
+  bottomBarInner: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 2, paddingHorizontal: 12 },
+  bottomActionBtn: { alignItems: 'center', justifyContent: 'center', minHeight: 52, flex: 1, minWidth: 0 },
+  bottomActionIcon: { width: 36, height: 36, borderRadius: 12, backgroundColor: 'rgba(255,255,255,0.06)', alignItems: 'center', justifyContent: 'center', borderWidth: 1, borderColor: 'rgba(255,255,255,0.1)' },
+  bottomActionLabel: { color: 'rgba(255,255,255,0.68)', fontSize: 10, marginTop: 5, textAlign: 'center' },
+  bottomActionCenterBtn: { alignItems: 'center', justifyContent: 'center', minHeight: 60, width: 76 },
   bottomPauseCenter: { width: 58, height: 58, borderRadius: 29, borderWidth: 1.5, borderColor: 'rgba(167,139,250,0.5)', alignItems: 'center', justifyContent: 'center', position: 'relative' },
   bottomPauseGlow: { position: 'absolute', width: 48, height: 48, borderRadius: 24, backgroundColor: 'rgba(99,102,241,0.18)', opacity: 0.95 },
-  betaPill: { backgroundColor: '#6366f1', paddingHorizontal: 6, paddingVertical: 2, borderRadius: 8, marginTop: 4 },
-  betaTxt: { color: '#fff', fontSize: 9, fontWeight: '700' },
   focusLockRow: { flexDirection: 'row', alignItems: 'center', gap: 7, marginTop: 6 },
   focusLockTxt: { color: 'rgba(255,255,255,0.45)', fontSize: 11, fontWeight: '500' },
 
   // Mini pill
-  miniInner: { position: 'absolute', top: 0, left: 0, right: 0, bottom: 0, flexDirection: 'row', alignItems: 'center', paddingHorizontal: 16 },
-  miniTimer: { color: '#fff', fontSize: 18, fontWeight: '700', letterSpacing: -0.5 },
-  miniSub: { color: 'rgba(255,255,255,0.45)', fontSize: 11, marginTop: 1 },
-  miniPauseBtn: { width: 36, height: 36, borderRadius: 18, backgroundColor: 'rgba(99,102,241,0.3)', alignItems: 'center', justifyContent: 'center' },
+  miniInner: { flex: 1, justifyContent: 'center', alignItems: 'center' },
+  miniPauseOverlay: { position: 'absolute', backgroundColor: 'rgba(0,0,0,0.5)', width: 44, height: 44, borderRadius: 22, justifyContent: 'center', alignItems: 'center' },
 
   // Complete
   completeScroll: { width: W, paddingHorizontal: 20, paddingBottom: 20, alignItems: 'center' },
@@ -906,18 +967,21 @@ const s = StyleSheet.create({
 
   // Modals / sheets
   modalOverlay: { flex: 1, justifyContent: 'flex-end', backgroundColor: 'rgba(0,0,0,0.6)' },
-  sheet: { borderTopLeftRadius: 24, borderTopRightRadius: 24, overflow: 'hidden', paddingBottom: 32, maxHeight: H * 0.75 },
+  sheet: { borderTopLeftRadius: 28, borderTopRightRadius: 28, overflow: 'hidden', paddingBottom: 32, maxHeight: H * 0.78, backgroundColor: 'rgba(10,12,28,0.96)', borderTopWidth: 1, borderColor: 'rgba(255,255,255,0.12)' },
   sheetHandle: { width: 36, height: 4, borderRadius: 2, backgroundColor: 'rgba(255,255,255,0.2)', alignSelf: 'center', marginTop: 10, marginBottom: 4 },
   sheetHeader: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingHorizontal: 20, paddingVertical: 12 },
   sheetTitle: { color: '#fff', fontSize: 16, fontWeight: '700' },
   tabRow: { flexDirection: 'row', gap: 8, paddingHorizontal: 20, marginBottom: 14 },
-  tabPill: { paddingHorizontal: 14, paddingVertical: 7, borderRadius: 20, backgroundColor: 'rgba(255,255,255,0.07)' },
+  tabPill: { minHeight: 44, paddingHorizontal: 16, paddingVertical: 10, borderRadius: 22, backgroundColor: 'rgba(255,255,255,0.07)', justifyContent: 'center' },
   tabPillActive: { backgroundColor: '#6366f1' },
   tabPillTxt: { color: 'rgba(255,255,255,0.55)', fontSize: 13, fontWeight: '600' },
 
   // Bg picker
   bgPreview: { height: 160, marginHorizontal: 20, borderRadius: 16, overflow: 'hidden', marginBottom: 14, alignItems: 'flex-end', justifyContent: 'flex-start' },
-  bgPreviewCheck: { margin: 10, width: 24, height: 24, borderRadius: 12, backgroundColor: '#6366f1', alignItems: 'center', justifyContent: 'center' },
+  bgPreviewMeta: { position: 'absolute', left: 14, bottom: 12 },
+  bgPreviewName: { color: '#fff', fontSize: 16, fontWeight: '700' },
+  bgPreviewHint: { color: 'rgba(255,255,255,0.65)', fontSize: 11, marginTop: 2 },
+  bgPreviewCheck: { position: 'absolute', top: 10, right: 10, width: 28, height: 28, borderRadius: 14, backgroundColor: '#6366f1', alignItems: 'center', justifyContent: 'center' },
   bgThumbRow: { paddingHorizontal: 20, gap: 10, paddingBottom: 4 },
   bgThumb: { width: 80, height: 80, borderRadius: 14, overflow: 'hidden', justifyContent: 'flex-end', padding: 6, borderWidth: 1.5, borderColor: 'transparent' },
   bgThumbActive: { borderColor: '#6366f1' },
@@ -932,12 +996,15 @@ const s = StyleSheet.create({
   soundName: { color: '#fff', fontSize: 14, fontWeight: '500' },
   soundDesc: { color: 'rgba(255,255,255,0.4)', fontSize: 12, marginTop: 1 },
   soundAddRow: { flexDirection: 'row', alignItems: 'center', paddingHorizontal: 20, paddingVertical: 14, gap: 12, borderTopWidth: 1, borderTopColor: 'rgba(255,255,255,0.06)' },
-  volRow: { flexDirection: 'row', alignItems: 'center', paddingHorizontal: 20, paddingTop: 12, borderTopWidth: 1, borderTopColor: 'rgba(255,255,255,0.06)', gap: 10 },
-  volTrack: { flex: 1, height: 4, backgroundColor: 'rgba(255,255,255,0.15)', borderRadius: 2, position: 'relative', justifyContent: 'center' },
-  volFill: { height: 4, backgroundColor: '#6366f1', borderRadius: 2, position: 'absolute', left: 0 },
+  volRow: { flexDirection: 'row', alignItems: 'center', paddingHorizontal: 20, paddingTop: 8, paddingBottom: 4, borderTopWidth: 1, borderTopColor: 'rgba(255,255,255,0.06)', gap: 10 },
+  volTrack: { flex: 1, height: 40, justifyContent: 'center' },
+  volRail: { height: 4, backgroundColor: 'rgba(255,255,255,0.15)', borderRadius: 2, position: 'relative' },
+  volFill: { height: 4, backgroundColor: '#818cf8', borderRadius: 2, position: 'absolute', left: 0 },
+  volThumb: { position: 'absolute', top: -6, width: 16, height: 16, marginLeft: -8, borderRadius: 8, backgroundColor: '#fff', borderWidth: 3, borderColor: '#818cf8' },
 
   // Toast
-  toast: { position: 'absolute', bottom: 100, left: 20, right: 20, alignItems: 'center', zIndex: 9999 },
-  toastInner: { paddingHorizontal: 18, paddingVertical: 12, borderRadius: 14, overflow: 'hidden', borderWidth: 1, borderColor: 'rgba(255,255,255,0.1)' },
+  // Toast — frosted glass card (shadow + hairline border + light tint base)
+  toast: { position: 'absolute', bottom: 100, left: 20, right: 20, alignItems: 'center', zIndex: 9999, shadowColor: '#000', shadowOffset: { width: 0, height: 8 }, shadowOpacity: 0.35, shadowRadius: 16, elevation: 14 },
+  toastInner: { paddingHorizontal: 18, paddingVertical: 13, borderRadius: 18, overflow: 'hidden', borderWidth: 1, borderColor: 'rgba(255,255,255,0.22)', backgroundColor: 'rgba(255,255,255,0.07)' },
   toastTxt: { color: '#fff', fontSize: 13, fontWeight: '500', textAlign: 'center' },
 });

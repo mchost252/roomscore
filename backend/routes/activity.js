@@ -3,6 +3,7 @@ const router = express.Router();
 const { protect } = require('../middleware/auth');
 const { prisma } = require('../config/database');
 const logger = require('../utils/logger');
+const { getLocalDayKey } = require('../utils/streak');
 
 /**
  * User Activity API
@@ -28,6 +29,31 @@ const addDays = (dateKey, n) => {
 };
 
 const daysInMonth = (year, monthIdx) => new Date(Date.UTC(year, monthIdx + 1, 0)).getUTCDate();
+
+const localMonthBoundaryToUtc = (year, monthIdx, day, timezone) => {
+  const target = Date.UTC(year, monthIdx, day);
+  const guess = new Date(target);
+  const parts = new Intl.DateTimeFormat('en-US', {
+    timeZone: timezone || 'UTC',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hourCycle: 'h23',
+  }).formatToParts(guess);
+  const values = Object.fromEntries(parts.map(part => [part.type, part.value]));
+  const observed = Date.UTC(
+    Number(values.year),
+    Number(values.month) - 1,
+    Number(values.day),
+    Number(values.hour),
+    Number(values.minute),
+    Number(values.second),
+  );
+  return new Date(guess.getTime() - (observed - guess.getTime()));
+};
 
 /**
  * Compute streak runs from a sorted list of unique 'YYYY-MM-DD' keys.
@@ -63,7 +89,7 @@ router.get('/me', protect, async (req, res, next) => {
     const userId = req.user.id;
     const month = typeof req.query.month === 'string' && MONTH_RE.test(req.query.month)
       ? req.query.month
-      : toDateKey(new Date()).slice(0, 7);
+      : getLocalDayKey(new Date(), req.user.timezone || 'UTC').slice(0, 7);
 
     const [yearStr, monthStr] = month.split('-');
     const year = parseInt(yearStr, 10);
@@ -71,8 +97,13 @@ router.get('/me', protect, async (req, res, next) => {
     const totalDays = daysInMonth(year, monthIdx);
     const monthStart = `${month}-01`;
     const monthEnd = `${month}-${String(totalDays).padStart(2, '0')}`;
+    const timezone = req.user.timezone || 'UTC';
+    const personalRange = {
+      gte: localMonthBoundaryToUtc(year, monthIdx, 1, timezone),
+      lt: localMonthBoundaryToUtc(year, monthIdx + 1, 1, timezone),
+    };
 
-    const todayKey = toDateKey(new Date());
+    const todayKey = getLocalDayKey(new Date(), timezone);
     const isCurrentMonth = todayKey.startsWith(month);
     const elapsedDays = isCurrentMonth
       ? parseInt(todayKey.slice(8, 10), 10)
@@ -88,7 +119,7 @@ router.get('/me', protect, async (req, res, next) => {
         where: {
           userId,
           isCompleted: true,
-          completedAt: { gte: new Date(`${monthStart}T00:00:00.000Z`), lte: new Date(`${monthEnd}T23:59:59.999Z`) },
+          completedAt: personalRange,
         },
         select: { completedAt: true },
       }),
@@ -100,7 +131,7 @@ router.get('/me', protect, async (req, res, next) => {
     }
     for (const p of personalCompletions) {
       if (!p.completedAt) continue;
-      const key = toDateKey(p.completedAt);
+      const key = getLocalDayKey(new Date(p.completedAt), timezone);
       days[key] = (days[key] || 0) + 1;
     }
 
@@ -139,7 +170,7 @@ router.get('/me', protect, async (req, res, next) => {
     ]);
 
     const allKeySet = new Set(allRoom.map((c) => c.completionDate));
-    for (const p of allPersonal) allKeySet.add(toDateKey(p.completedAt));
+    for (const p of allPersonal) allKeySet.add(getLocalDayKey(new Date(p.completedAt), timezone));
     const allKeys = [...allKeySet].sort();
 
     const runs = computeStreakRuns(allKeys);
@@ -187,7 +218,7 @@ router.get('/me', protect, async (req, res, next) => {
       },
     });
   } catch (error) {
-    logger.error('Activity fetch failed:', error);
+    logger.error('Activity fetch failed');
     next(error);
   }
 });

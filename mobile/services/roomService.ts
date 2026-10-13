@@ -38,6 +38,13 @@ function mapRoom(raw: any): RoomDetail {
     groupAura: raw.groupAura,
     onlineCount: raw.onlineCount,
     weeklyPoints: raw.weeklyPoints,
+    viewerMembershipStatus: raw.viewerMembershipStatus ?? null,
+    viewerIsPinned: raw.viewerIsPinned === true,
+    viewerIsMuted: raw.viewerIsMuted === true,
+    membersCanInvite: raw.membersCanInvite === true,
+    unreadCount: typeof raw.unreadCount === 'number' ? raw.unreadCount : 0,
+    chatLocked: raw.chatLocked === true,
+    lastMessage: raw.lastMessage ?? null,
   };
 }
 
@@ -97,6 +104,22 @@ export interface RoomSettingsPayload {
   showJoinCode?: boolean;
 }
 
+export interface RoomInviteFriend {
+  id: string;
+  username: string;
+  avatar: string | null;
+  status: 'available' | 'invited' | 'member' | 'join_requested' | 'removed';
+  inviteOnly: boolean;
+}
+
+export interface RoomInvitation {
+  id: string;
+  roomId: string;
+  room: { id: string; name: string; roomDp: string | null };
+  inviter: { id: string; username: string; avatar: string | null };
+  createdAt: string;
+}
+
 // ── Room Chat ─────────────────────────────────────────────────────────────
 export interface RoomChatMessage {
   id: string;
@@ -108,8 +131,25 @@ export interface RoomChatMessage {
   type: 'user' | 'system';
   replyToId?: string | null;
   replyToText?: string | null;
+  /** Set when the quoted message was media, so the preview can say "Photo". */
+  replyToMediaType?: 'image' | 'file' | null;
+  replyToMediaName?: string | null;
   createdAt: string;
   reactions?: Array<{ emoji: string; userId: string }>;
+  mediaUrl?: string | null;
+  mediaType?: 'image' | 'file' | null;
+  mediaName?: string | null;
+  mediaSize?: number | null;
+  /** Server-derived: true when the content originated with another member. */
+  forwarded?: boolean;
+  /** Times this message has been forwarded. Unused for now; see ChatBubble. */
+  forwardCount?: number;
+  /** True only once every other active member has a read receipt. */
+  readByAll?: boolean;
+  readByCount?: number;
+  readerCount?: number;
+  deliveredByAll?: boolean;
+  deliveredByCount?: number;
 }
 
 function mapChatMessage(raw: any): RoomChatMessage {
@@ -124,15 +164,41 @@ function mapChatMessage(raw: any): RoomChatMessage {
     type: raw.type || 'user',
     replyToId: raw.replyToId,
     replyToText: raw.replyToText,
+    replyToMediaType: raw.replyToMediaType || null,
+    replyToMediaName: raw.replyToMediaName || null,
     createdAt: raw.createdAt || new Date().toISOString(),
     reactions: Array.isArray(raw.reactions) ? raw.reactions : [],
+    mediaUrl: raw.mediaUrl || null,
+    mediaType: raw.mediaType || null,
+    mediaName: raw.mediaName || null,
+    mediaSize: typeof raw.mediaSize === 'number' ? raw.mediaSize : null,
+    forwarded: raw.forwarded === true,
+    forwardCount: typeof raw.forwardCount === 'number' ? raw.forwardCount : 0,
+    readByAll: raw.readByAll === true,
+    readByCount: typeof raw.readByCount === 'number' ? raw.readByCount : 0,
+    readerCount: typeof raw.readerCount === 'number' ? raw.readerCount : 0,
+    deliveredByAll: raw.deliveredByAll === true,
+    deliveredByCount: typeof raw.deliveredByCount === 'number' ? raw.deliveredByCount : 0,
   };
 }
 
 export const RoomService = {
+  async getRooms(): Promise<RoomDetail[]> {
+    const res = await api.get('/rooms');
+    return (res.data.rooms || []).map(mapRoom);
+  },
+
   async getRoom(roomId: string): Promise<RoomDetail> {
     const res = await api.get(`/rooms/${roomId}`);
     return mapRoom(res.data.room);
+  },
+
+  async getRoomSnapshot(roomId: string): Promise<{ room: RoomDetail; members: RoomMember[] }> {
+    const res = await api.get(`/rooms/${roomId}`);
+    const rawRoom = res.data.room;
+    const room = mapRoom(rawRoom);
+    const members = Array.isArray(rawRoom?.members) ? rawRoom.members.map(mapMember) : [];
+    return { room, members };
   },
 
   async getRoomMembers(roomId: string): Promise<RoomMember[]> {
@@ -165,6 +231,45 @@ export const RoomService = {
     return mapRoom(res.data.room);
   },
 
+  async setInvitePolicy(roomId: string, membersCanInvite: boolean): Promise<void> {
+    await api.put(`/rooms/${roomId}/invite-policy`, { membersCanInvite });
+  },
+
+  async setChatLock(roomId: string, locked: boolean): Promise<void> {
+    await api.put(`/rooms/${roomId}/chat-lock`, { locked });
+  },
+
+  async getRoomInviteOptions(roomId: string): Promise<RoomInviteFriend[]> {
+    const res = await api.get(`/rooms/${roomId}/invitation-options`);
+    return (res.data?.friends || []).map((friend: any) => ({
+      id: String(friend.id),
+      username: String(friend.username || 'Friend'),
+      avatar: friend.avatar || null,
+      status: friend.status || 'available',
+      inviteOnly: friend.inviteOnly === true,
+    }));
+  },
+
+  async inviteFriend(roomId: string, inviteeId: string): Promise<'invited' | 'join_requested' | 'member'> {
+    const res = await api.post(`/rooms/${roomId}/invitations`, { inviteeId });
+    return res.data?.status || 'invited';
+  },
+
+  async getUnreadRoomCount(): Promise<number> {
+    const res = await api.get('/rooms/unread-count');
+    return typeof res.data?.unreadCount === 'number' ? res.data.unreadCount : 0;
+  },
+
+  async getPendingRoomInvitations(): Promise<RoomInvitation[]> {
+    const res = await api.get('/rooms/invitations');
+    return res.data?.invitations || [];
+  },
+
+  async respondToRoomInvitation(invitationId: string, response: 'accept' | 'decline'): Promise<{ roomId?: string; roomName?: string }> {
+    const res = await api.put(`/rooms/invitations/${invitationId}/respond`, { response });
+    return { roomId: res.data?.roomId, roomName: res.data?.roomName };
+  },
+
   // ── Delete room (owner only, cascade) ────────────────────────────────────
   async deleteRoom(roomId: string): Promise<void> {
     await api.delete(`/rooms/${roomId}`);
@@ -173,6 +278,17 @@ export const RoomService = {
   // ── Leave room (members only, owner cannot leave) ────────────────────────
   async leaveRoom(roomId: string): Promise<void> {
     await api.delete(`/rooms/${roomId}/leave`);
+  },
+
+  async updateRoomPreferences(
+    roomId: string,
+    preferences: { pinned?: boolean; muted?: boolean },
+  ): Promise<{ pinned: boolean; muted: boolean }> {
+    const res = await api.put(`/rooms/${roomId}/preferences`, preferences);
+    if (!res.data?.success || !res.data?.preference) {
+      throw new Error(res.data?.message || 'Could not save room preferences');
+    }
+    return res.data.preference;
   },
 
   // ── Pending members (owner only) ─────────────────────────────────────────
@@ -212,21 +328,70 @@ export const RoomService = {
     if (opts?.before) params.before = opts.before;
     if (opts?.lastId) params.last_id = opts.lastId;
     const res = await api.get(`/rooms/${roomId}/chat`, { params });
-    return (res.data.messages || []).map(mapChatMessage);
+    const messages: RoomChatMessage[] = (res.data.messages || []).map((raw: any) => mapChatMessage(raw));
+    const messageIds = messages
+      .filter((message: RoomChatMessage) => message.type === 'user')
+      .map((message: RoomChatMessage) => message.id)
+      .filter((id: string): id is string => Boolean(id));
+    if (messageIds.length > 0) {
+      void this.markRoomChatDelivered(roomId, messageIds).catch(error => {
+        console.warn('[RoomService] Failed to acknowledge room-message delivery:', error);
+      });
+    }
+    return messages;
+  },
+
+  async markRoomChatDelivered(roomId: string, messageIds: string[]): Promise<number> {
+    if (messageIds.length === 0) return 0;
+    const res = await api.post(`/rooms/${roomId}/chat/delivered`, { messageIds });
+    return typeof res.data?.delivered === 'number' ? res.data.delivered : 0;
+  },
+
+  /** Report that the caller has seen a message, so senders' ticks can turn blue. */
+  async markRoomChatRead(roomId: string, messageId: string): Promise<number> {
+    const res = await api.post(`/rooms/${roomId}/chat/read`, { messageId });
+    return typeof res.data?.marked === 'number' ? res.data.marked : 0;
   },
 
   async sendRoomChat(
     roomId: string,
     content: string,
     replyTo?: { id: string; text: string },
+attachment?: {
+      mediaUrl: string;
+      mediaType: 'image' | 'file';
+      mediaName?: string;
+      mediaSize?: number;
+    },
+    /**
+     * Source message to forward. The server copies its body, media and label, so
+     * only the id travels; it is mutually exclusive with `attachment`.
+     */
+    forwardId?: string,
   ): Promise<RoomChatMessage> {
     const body: Record<string, any> = { message: content };
     if (replyTo) {
       body.replyToId = replyTo.id;
-      body.replyToText = replyTo.text;
+      if (replyTo.text) body.replyToText = replyTo.text;
+    }
+    if (forwardId) {
+      body.forwardId = forwardId;
+    } else if (attachment) {
+      body.mediaUrl = attachment.mediaUrl;
+      body.mediaType = attachment.mediaType;
+      if (attachment.mediaName) body.mediaName = attachment.mediaName;
+      if (typeof attachment.mediaSize === 'number') body.mediaSize = attachment.mediaSize;
     }
     const res = await api.post(`/rooms/${roomId}/chat`, body);
     return mapChatMessage(res.data.message);
+  },
+
+  async deleteRoomChat(
+    roomId: string,
+    messageId: string,
+    scope: 'me' | 'everyone',
+  ): Promise<void> {
+    await api.delete(`/rooms/${roomId}/chat/${messageId}`, { params: { scope } });
   },
 };
 

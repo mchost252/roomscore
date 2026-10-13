@@ -597,6 +597,25 @@ const RoomDetailPage = () => {
         }
       });
 
+      socket.on('chat:reaction', (data) => {
+        if (data?.roomId !== roomId || !data.messageId || !data.emoji) return;
+        const action = data.action === 'remove' ? 'remove' : 'add';
+        setChatMessages(prev => prev.map(message => {
+          const messageId = message._id || message.id;
+          if (messageId !== data.messageId) return message;
+          const reactions = Array.isArray(message.reactions) ? [...message.reactions] : [];
+          const index = reactions.findIndex(reaction =>
+            reaction.emoji === data.emoji && reaction.userId === data.userId
+          );
+          if (action === 'remove') {
+            if (index >= 0) reactions.splice(index, 1);
+          } else if (index < 0) {
+            reactions.push({ emoji: data.emoji, userId: data.userId });
+          }
+          return { ...message, reactions };
+        }));
+      });
+
       // Listen for task created
       socket.on('task:created', (data) => {
         if (data.roomId === roomId) {
@@ -738,7 +757,6 @@ const RoomDetailPage = () => {
           setPendingMembers(prev => [...prev, { userId: data.user, requestedAt: new Date() }]);
         }
       });
-
       // Listen for premium status updates (all members see this)
       socket.on('room:premiumUpdated', (data) => {
         if (data.roomId === roomId) {
@@ -762,6 +780,7 @@ const RoomDetailPage = () => {
         socket.off('member:left');
         socket.off('member:kicked');
         socket.off('room:joinRequest');
+        socket.off('chat:reaction');
         socket.off('room:premiumUpdated');
       };
     }

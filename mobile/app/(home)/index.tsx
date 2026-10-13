@@ -1,10 +1,10 @@
-import React, { useState, useEffect, useRef, useCallback, useLayoutEffect, useMemo } from 'react';
+import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import { useFocusEffect } from 'expo-router';
 import {
   View, Text, StyleSheet, Alert, TouchableOpacity, ScrollView,
-  TextInput, Animated, Dimensions, Platform, StatusBar,
-  KeyboardAvoidingView, Pressable, Image, Switch, Modal,
-  InteractionManager,
+  TextInput, Animated, Dimensions, StatusBar,
+  Pressable, Image, Modal,
+  InteractionManager, ActivityIndicator,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
@@ -18,17 +18,20 @@ import taskService, { PersonalTask } from '../../services/taskService';
 import messageService from '../../services/messageService';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { HomeNavContext } from '../../context/HomeNavContext';
-import { getTaskStatus, taskStatusColors, TaskStatus } from '../../utils/taskStatusConfig';
-import notificationService from '../../services/notificationService';
+import notificationService, { resolveNotificationDestination } from '../../services/notificationService';
 import realtimeEvents from '../../services/realtimeEvents';
 import KriosDatePicker from '../../components/KriosDatePicker';
 import Skia3DCard from '../../components/Skia3DCard';
 import ConfettiCelebration from '../../components/ConfettiCelebration';
 import AIClarificationSheet from '../../components/AIClarificationSheet';
-import AIBlobToast from '../../components/ai/AIBlobToast';
-import { checkVagueness, ClarificationQuestion, fetchAINote } from '../../services/aiNoteService';
+import PersonalTaskReviewSheet from '../../components/PersonalTaskReviewSheet';
+import { AINote, cacheGeneratedAINote, checkVagueness, ClarificationQuestion, generateTaskSuggestion } from '../../services/aiNoteService';
 import { useRoomsInstant } from '../../hooks/room/useRoomsInstant';
 import api from '../../services/api';
+import personalContextService, { RadarItem } from '../../services/personalContextService';
+import { ActivityData, getMyActivity } from '../../services/activityService';
+import taskCompletionHistory from '../../services/taskCompletionHistory';
+import { useHomeDate } from '../../context/HomeDateContext';
 
 import { secureStorage } from '../../services/storage';
 import { TOKEN_KEY } from '../../constants/config';
@@ -72,7 +75,20 @@ const MONTH_NAMES = ['January','February','March','April','May','June','July','A
 const DAY_SHORT   = ['S','M','T','W','T','F','S'];
 const DAY_NAMES   = ['Sun','Mon','Tue','Wed','Thu','Fri','Sat'];
 function daysInMonth(y: number, m: number) { return new Date(y, m + 1, 0).getDate(); }
+function monthKey(date: Date) { return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}`; }
+function dayKey(date: Date) { return `${monthKey(date)}-${String(date.getDate()).padStart(2, '0')}`; }
 function startOfMonth(y: number, m: number) { return new Date(y, m, 1).getDay(); }
+function taskDraftScheduleLabel(draft: PendingTaskDraft) {
+  const date = new Date(draft.dueDate);
+  const time = date.toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' });
+  if (draft.taskType === 'daily') return `Every day · ${time}`;
+  if (draft.taskType === 'custom') {
+    const days = draft.daysOfWeek.slice().sort((a, b) => a - b).map(day => DAY_NAMES[day]).join(', ');
+    return `${days} · ${time}`;
+  }
+  const dateLabel = date.toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric' });
+  return draft.allDay ? `${dateLabel} · All day` : `${dateLabel} · ${time}`;
+}
 function isSameDay(a: Date, b: Date) {
   return a.getFullYear()===b.getFullYear() && a.getMonth()===b.getMonth() && a.getDate()===b.getDate();
 }
@@ -83,23 +99,89 @@ function getWeekDays(ref: Date): Date[] {
 interface ThreadEntry {
   id: string; type: 'note'|'reminder'|'snooze'|'complete'|'created'; text: string; timestamp: Date;
 }
+interface PendingTaskDraft {
+  title: string;
+  bucket: 'today' | 'week' | 'someday' | 'inbox';
+  priority: 'urgent' | 'low' | 'medium' | 'high';
+  taskType: 'one-time' | 'daily' | 'custom';
+  daysOfWeek: number[];
+  allDay: boolean;
+  dueDate: string;
+  notesContext: string;
+}
+function isTaskScheduledOnDate(task: PersonalTask, date: Date) {
+  const createdOn = new Date(task.createdAt);
+  const targetDay = new Date(date.getFullYear(), date.getMonth(), date.getDate());
+  const createdDay = new Date(createdOn.getFullYear(), createdOn.getMonth(), createdOn.getDate());
+  if (targetDay < createdDay) return false;
+  if (task.taskType === 'custom') return (task.daysOfWeek || []).map(Number).includes(targetDay.getDay());
+  if (task.taskType === 'daily') return true;
+  return task.dueDate ? isSameDay(new Date(task.dueDate), targetDay) : isSameDay(createdOn, targetDay);
+}
+function isTaskCompletedOnDate(task: PersonalTask, date: Date, history: Record<string, string[]>) {
+  const key = dayKey(date);
+  if (task.roomId === 'local') {
+    if (history[task.id]?.includes(key)) return true;
+    if (task.isCompleted && task.completedAt && dayKey(new Date(task.completedAt)) === key) return true;
+    return false;
+  }
+  if (task.completedAt) return dayKey(new Date(task.completedAt)) === key;
+  return Boolean(task.isCompleted) && isSameDay(date, new Date());
+}
+
+function mapRoomTaskToPlanTask(room: any, task: any): PersonalTask {  return {
+    ...task,
+    roomId: room.id,
+    title: `${room.name} · ${task.title}`,
+    description: task.description || '',
+    priority: 'medium' as const,
+    bucket: 'room' as const,
+    dueDate: task.dueDate || task.createdAt,
+    daysOfWeek: Array.isArray(task.daysOfWeek)
+      ? task.daysOfWeek.map(Number)
+      : typeof task.daysOfWeek === 'string'
+        ? task.daysOfWeek.split(',').filter(Boolean).map(Number)
+        : undefined,
+    isCompleted: task.isCompleted === true,
+    completedAt: task.completedAt,
+    isJoined: task.isJoined === true,
+    createdAt: task.createdAt,
+    points: task.points || 10,
+    isActive: task.isActive !== false,
+    taskType: task.taskType || 'daily',
+  };
+}
+
+const roomDayTaskCache = new Map<string, PersonalTask[]>();
+const roomDayTaskKey = (roomId: string, userId: string, date: Date) => `${roomId}|${userId}|${dayKey(date)}`;
+
+/** Filter buckets for the selected day. */
+type DayFilter = 'pending' | 'due' | 'done' | null;
+
+/** A task counts as "due" when it carries an explicit clock time. */
+function hasClockTime(task: PersonalTask): boolean {
+  if (!task.dueDate) return false;
+  const due = new Date(task.dueDate);
+  if (Number.isNaN(due.getTime())) return false;
+  return due.getHours() !== 0 || due.getMinutes() !== 0;
+}
 // ─── MAIN SCREEN ─────────────────────────────────────────────────────────────
 export default function HomeScreen() {
   const t = useT();
-  const { user } = useAuth();
+  const { user, loadUser } = useAuth();
   const { isDark } = useTheme();
-  const { myRooms } = useRoomsInstant();
+  const { myRooms, ready: roomsReady } = useRoomsInstant();
   const router = useRouter();
   const insets = useSafeAreaInsets();
-  const { setOpenAIChat, setOpenAddTask } = React.useContext(HomeNavContext);
+  const { setOpenAIChat, setOpenAddTask, setHomeReady } = React.useContext(HomeNavContext);
 
   // ── Calendar state ────────────────────────────────────────────────────────
-  const today = new Date();
-  const [selectedDate, setSelectedDate]     = useState(today);
+  const today = useMemo(() => new Date(), []);
+  const { selectedDate, setSelectedDate } = useHomeDate();
   const [calMonth, setCalMonth]             = useState(today.getMonth());
   const [calYear, setCalYear]               = useState(today.getFullYear());
   const [calView, setCalView]               = useState<'week'|'month'>('week');
-  const weekDays = getWeekDays(selectedDate);
+  const weekDays = useMemo(() => getWeekDays(selectedDate), [selectedDate]);
   const totalDays = daysInMonth(calYear, calMonth);
   const startDay  = startOfMonth(calYear, calMonth);
   const calHeight = useRef(new Animated.Value(1)).current;
@@ -124,55 +206,213 @@ export default function HomeScreen() {
   const [searchQuery, setSearchQuery]       = useState('');
 
   // ── Task status filter ────────────────────────────────────────────────────
-  const [statusFilter, setStatusFilter]     = useState<TaskStatus | null>(null);
+  const [statusFilter, setStatusFilter]     = useState<DayFilter>(null);
 
   // ── Tasks ─────────────────────────────────────────────────────────────────
   const [tasks, setTasks]                   = useState<PersonalTask[]>([]);
+  const [roomTasksForDate, setRoomTasksForDate] = useState<PersonalTask[] | null>(null);
+  const [activityByMonth, setActivityByMonth] = useState<Record<string, ActivityData>>({});
+  const [radarItems, setRadarItems]         = useState<RadarItem[]>([]);
+  const [roomTasksExpanded, setRoomTasksExpanded] = useState(false);
+  const [roomTasksLoading, setRoomTasksLoading] = useState(false);
   const [loading, setLoading]               = useState(false);
   const [threadMap, setThreadMap]           = useState<Record<string,ThreadEntry[]>>({});
-  const taskDates = useMemo(
-    () => tasks.filter(t => t.dueDate).map(t => new Date(t.dueDate!)),
-    [tasks]
+  // One read per render instead of one MMKV parse per task.
+  const completionHistory = useMemo(
+    () => taskCompletionHistory.snapshot(),
+    [tasks, roomTasksForDate, myRooms],
   );
+  // Compare calendar days, not timestamps. `selectedDate` is midnight while a
+  // "now" Date carries the current time, so a raw comparison marked today as past.
+  const nowDayKey = dayKey(new Date());
+  const selectedDayKey = dayKey(selectedDate);
+  const isPastSelected = selectedDayKey < nowDayKey;
+  const isFutureSelected = selectedDayKey > nowDayKey;
+  const activityMonths = useMemo(
+    () => Array.from(new Set([
+      ...weekDays.map(monthKey),
+      monthKey(new Date(calYear, calMonth, 1)),
+    ])),
+    [weekDays, calMonth, calYear],
+  );
+  const activityMonthKey = activityMonths.join('|');
+  const localActivityDates = useMemo(() => {
+    const dates = new Set<string>();
+    const currentRoomTasks = roomTasksForDate || myRooms.flatMap(room =>
+      (room.tasks || []).map(task => mapRoomTaskToPlanTask(room, task)),
+    );
+    [...tasks, ...currentRoomTasks].forEach(task => {
+      if (task.isCompleted && task.completedAt) dates.add(dayKey(new Date(task.completedAt)));
+    });
+    return dates;
+  }, [tasks, roomTasksForDate, myRooms]);
+  const hasActivityDate = useCallback((date: Date) => {
+    const key = dayKey(date);
+    const month = activityByMonth[monthKey(date)];
+    return (month?.days?.[key] || 0) > 0 || localActivityDates.has(key);
+  }, [activityByMonth, localActivityDates]);
+
+  useEffect(() => {
+    if (!user?.id) return;
+    let active = true;
+    Promise.all(activityMonths.map(async month => {
+      const data = await getMyActivity(month);
+      return [month, data] as const;
+    })).then(entries => {
+      if (!active) return;
+      setActivityByMonth(previous => {
+        const next = { ...previous };
+        entries.forEach(([month, data]) => {
+          if (data) next[month] = data;
+        });
+        return next;
+      });
+    }).catch(error => {
+      console.warn('[HomeScreen] Activity refresh failed:', error?.message || error);
+    });
+    return () => {
+      active = false;
+    };
+  }, [activityMonthKey, tasks, myRooms, user?.id]);
+
+  useEffect(() => {
+    let active = true;
+    if (!user?.id) {
+      setRoomTasksForDate([]);
+      setRoomTasksLoading(false);
+      return () => {
+        active = false;
+      };
+    }
+    if (!roomsReady) {
+      setRoomTasksForDate(null);
+      setRoomTasksLoading(false);
+      return () => {
+        active = false;
+      };
+    }
+    const eligibleRooms = myRooms.filter(room => room.userRole !== 'pending' && room.isActive !== false);
+    if (eligibleRooms.length === 0) {
+      setRoomTasksForDate([]);
+      setRoomTasksLoading(false);
+      return () => {
+        active = false;
+      };
+    }
+
+    const cachedTasks = eligibleRooms
+      .map(room => roomDayTaskCache.get(roomDayTaskKey(room.id, user?.id || '', selectedDate)))
+      .filter((items): items is PersonalTask[] => Array.isArray(items))
+      .flat();
+    setRoomTasksForDate(cachedTasks.length > 0 ? cachedTasks : null);
+    setRoomTasksLoading(cachedTasks.length === 0);
+    Promise.all(eligibleRooms.map(async room => {
+      const roomTasks = await taskService.getTasksForDate(room.id, selectedDate, user?.id);
+      const mapped = roomTasks
+        .filter(task => task.isActive !== false && task.isJoined === true)
+        .map(task => mapRoomTaskToPlanTask(room, task));
+      roomDayTaskCache.set(roomDayTaskKey(room.id, user?.id || '', selectedDate), mapped);
+      return mapped;
+    })).then(groups => {
+      if (active) setRoomTasksForDate(groups.flat());
+    }).catch(error => {
+      if (active && user?.id && error?.response?.status !== 401 && error?.message !== 'No active session') {
+        console.warn('[HomeScreen] Room day task refresh failed:', error?.message || error);
+        setRoomTasksForDate(null);
+      }
+    }).finally(() => {
+      if (active) setRoomTasksLoading(false);
+    });
+    return () => {
+      active = false;
+    };
+  }, [myRooms, roomsReady, selectedDate, user?.id]);
+
+  const roomPlanTasks = useMemo<PersonalTask[]>(() => {
+    const source = roomTasksForDate ?? myRooms
+      .filter(room => room.userRole !== 'pending' && room.isActive !== false)
+      .flatMap(room => (room.tasks || []).map(task => mapRoomTaskToPlanTask(room, task)));
+    return source
+      .filter(task => task.isActive !== false && task.isJoined === true)
+      .filter(task => isTaskScheduledOnDate(task, selectedDate));
+  }, [myRooms, roomTasksForDate, selectedDate]);
+  const dashboardTasks = useMemo(() => [...tasks, ...roomPlanTasks], [tasks, roomPlanTasks]);
   const activeRoomCount = useMemo(
     () => myRooms.filter(room => room.isActive !== false).length,
     [myRooms],
   );
-  const tasksForDate = useMemo(() => {
-    if (searchQuery.trim()) {
-      return tasks.filter(t => t.title.toLowerCase().includes(searchQuery.toLowerCase().trim()));
-    }
-    if (statusFilter) {
-      return tasks.filter(t => !t.isCompleted && getTaskStatus(t.dueDate ? new Date(t.dueDate) : null) === statusFilter);
-    }
-    return tasks.filter(t => {
-      const createdOn = new Date(t.createdAt);
-      if (selectedDate < new Date(createdOn.getFullYear(), createdOn.getMonth(), createdOn.getDate())) return false;
-      if (t.taskType === 'custom' && Array.isArray(t.daysOfWeek) && t.daysOfWeek.length) {
-        return t.daysOfWeek.includes(selectedDate.getDay());
-      }
-      if (t.taskType === 'daily') return true;
-      if (!t.dueDate) return isSameDay(new Date(t.createdAt), selectedDate);
-      return isSameDay(new Date(t.dueDate), selectedDate);
-    });
-  }, [tasks, searchQuery, statusFilter, selectedDate]);
-  const todayCompleted = useMemo(
-    () => tasks.filter(task => task.isCompleted && task.dueDate && isSameDay(new Date(task.dueDate), today)).length,
-    [tasks, today],
+  const normalizedDashboardTasks = useMemo(
+    () => dashboardTasks.map(task => ({
+      ...task,
+      isCompleted: isTaskCompletedOnDate(task, selectedDate, completionHistory),
+    })),
+    [dashboardTasks, selectedDate, completionHistory],
   );
-  const { pendingCount, ongoingCount, upcomingCount, dueCount, done } = useMemo(() => {
-    let pending = 0, ongoing = 0, upcoming = 0, due = 0;
-    const completed: PersonalTask[] = [];
-    for (const t of tasks) {
-      if (t.isCompleted) { completed.push(t); continue; }
-      pending++;
-      const status = getTaskStatus(t.dueDate ? new Date(t.dueDate) : null);
-      if (status === 'ongoing') ongoing++;
-      else if (status === 'upcoming') upcoming++;
-      else if (status === 'due') due++;
+  // Every task scheduled on the selected day, before search/filter is applied.
+  // Chip counts must come from this list or the numbers lie.
+  const dayTasks = useMemo(
+    () => normalizedDashboardTasks.filter(task => isTaskScheduledOnDate(task, selectedDate)),
+    [normalizedDashboardTasks, selectedDate],
+  );
+  const dayBuckets = useMemo(() => {
+    let pending = 0;
+    let due = 0;
+    let done = 0;
+    for (const task of dayTasks) {
+      if (isTaskCompletedOnDate(task, selectedDate, completionHistory)) { done += 1; continue; }
+      if (hasClockTime(task)) due += 1;
+      else pending += 1;
     }
-    return { pendingCount: pending, ongoingCount: ongoing, upcomingCount: upcoming, dueCount: due, done: completed };
-  }, [tasks]);
+    return { pending, due, done };
+  }, [dayTasks, selectedDate, completionHistory]);
+  const pendingLabel = isPastSelected ? 'Missed' : isFutureSelected ? 'Upcoming' : 'Active';
+  const tasksForDate = useMemo(() => {
+    let list = dayTasks;
+    if (searchQuery.trim()) {
+      const needle = searchQuery.toLowerCase().trim();
+      list = list.filter(task => task.title.toLowerCase().includes(needle));
+    }
+    // Search and the day filter combine instead of cancelling each other out.
+    if (statusFilter === 'pending') {
+      list = list.filter(task => !isTaskCompletedOnDate(task, selectedDate, completionHistory));
+    } else if (statusFilter === 'done') {
+      list = list.filter(task => isTaskCompletedOnDate(task, selectedDate, completionHistory));
+    } else if (statusFilter === 'due') {
+      list = list.filter(task => !isTaskCompletedOnDate(task, selectedDate, completionHistory) && hasClockTime(task));
+    }
+    return list;
+  }, [dayTasks, searchQuery, statusFilter, selectedDate, completionHistory]);
+  const roomTasksForSelectedDate = useMemo(
+    () => tasksForDate.filter(task => task.bucket === 'room'),
+    [tasksForDate],
+  );
+  const personalTasksForDate = useMemo(
+    () => tasksForDate.filter(task => task.bucket !== 'room'),
+    [tasksForDate],
+  );
+  const roomNamesForDate = useMemo(
+    () => Array.from(new Set(roomTasksForSelectedDate.map(task => {
+      const room = myRooms.find(item => item.id === task.roomId);
+      return room?.name || 'Room task';
+    }))),
+    [myRooms, roomTasksForSelectedDate],
+  );
+  const todayCompleted = useMemo(() => {
+    const currentRoomTasks = myRooms.flatMap(room =>
+      (room.tasks || [])
+        .filter(task => task.isActive !== false && task.isJoined === true)
+        .map(task => mapRoomTaskToPlanTask(room, task)),
+    );
+    const localCount = [...tasks, ...currentRoomTasks].filter(task =>
+      isTaskCompletedOnDate(task, today, completionHistory) && isTaskScheduledOnDate(task, today),
+    ).length;
+    const activityCount = activityByMonth[monthKey(today)]?.days?.[dayKey(today)] || 0;
+    return Math.max(localCount, activityCount);
+  }, [activityByMonth, myRooms, tasks, today, completionHistory]);
+  const done = useMemo(
+    () => normalizedDashboardTasks.filter(task => task.isCompleted),
+    [normalizedDashboardTasks],
+  );
   const earnedXp = useMemo(() => {
     if (typeof user?.xp === 'number') return user.xp;
     const priorityMultiplier: Record<string, number> = { low: 1, medium: 1.25, high: 1.5, urgent: 2 };
@@ -242,12 +482,14 @@ export default function HomeScreen() {
     return () => handle.cancel();
   }, [tasks]);
   const addTaskAnim                         = useRef(new Animated.Value(H)).current;
+  const [editingTask, setEditingTask]       = useState<PersonalTask | null>(null);
   const [newTaskTitle, setNewTaskTitle]     = useState('');
   const [newTaskBucket, setNewTaskBucket]   = useState<'today'|'week'|'someday'|'inbox'>('today');
   const [newTaskPriority, setNewTaskPriority] = useState<'urgent'|'low'|'medium'|'high'>('medium');
   const [newTaskType, setNewTaskType]     = useState<'one-time'|'daily'|'custom'>('one-time');
   const [newTaskDays, setNewTaskDays]     = useState<number[]>([new Date().getDay()]);
   const [newTaskAllDay, setNewTaskAllDay] = useState(false);
+  const [newTaskContext, setNewTaskContext] = useState('');
   const [statsExpanded, setStatsExpanded] = useState(false);
   const [showHomeGuide, setShowHomeGuide] = useState(false);
   const [notificationPanelOpen, setNotificationPanelOpen] = useState(false);
@@ -258,6 +500,14 @@ export default function HomeScreen() {
     AsyncStorage.getItem('krios.homeGuideSeen').then(seen => {
       if (!seen) setShowHomeGuide(true);
     }).catch(error => console.warn('[HomeScreen] Could not read Home guide state:', error));
+  }, []);
+
+  useEffect(() => {
+    const unsubscribe = personalContextService.subscribe(context => {
+      setRadarItems(context.radar.filter(item => item.status === 'active' || item.status === 'snoozed'));
+    });
+    personalContextService.getContext().catch(() => {});
+    return unsubscribe;
   }, []);
 
   const dismissHomeGuide = useCallback(() => {
@@ -285,29 +535,11 @@ export default function HomeScreen() {
     setNotificationPanelOpen(false);
     notificationPanelAnim.setValue(0);
     await api.put(`/notifications/${item.id}/read`).catch(error => {
-      console.warn('[HomeScreen] Could not mark notification read:', error);
+      console.warn('[HomeScreen] Failed to mark notification read:', error);
     });
-    const data = item.data || {};
-    if (item.type === 'task_reminder' || item.type === 'task_completed' || item.type === 'task_approved') {
-      const taskId = typeof data.taskId === 'string' ? data.taskId : undefined;
-      if (taskId) {
-        router.push({ pathname: '/(home)/task-thread', params: { taskId } });
-        return;
-      }
-    }
-    if (item.type === 'room_invite' && typeof data.roomId === 'string') {
-      router.push({ pathname: '/(home)/room-detail', params: { roomId: data.roomId, openRequests: '1' } });
-      return;
-    }
-    if (item.type?.startsWith('room_') && typeof data.roomId === 'string') {
-      router.push({ pathname: '/(home)/room-detail', params: { roomId: data.roomId } });
-      return;
-    }
-    if (item.type === 'direct_message' && typeof data.conversationId === 'string') {
-      router.push({ pathname: '/(home)/chat', params: { conversationId: data.conversationId } });
-      return;
-    }
-    router.push('/(home)/notifications');
+    const destination = resolveNotificationDestination(item.type, item.data || {});
+    if (destination) router.push(destination as any);
+    else router.push('/(home)/notifications');
   }, [notificationPanelAnim, router]);
   const [newTaskDue, setNewTaskDue]         = useState<Date>(today);
   const [newTaskTime, setNewTaskTime]       = useState<string>('09:00');
@@ -316,21 +548,49 @@ export default function HomeScreen() {
   // ── AI Clarification sheet state ──────────────────────────────────────────
   const [showClarification, setShowClarification] = useState(false);
   const [clarificationQuestions, setClarificationQuestions] = useState<ClarificationQuestion[]>([]);
-  const [pendingTask, setPendingTask] = useState<PersonalTask | null>(null);
+  const [pendingTaskDraft, setPendingTaskDraft] = useState<PendingTaskDraft | null>(null);
+  const [pendingClarificationAnswers, setPendingClarificationAnswers] = useState<Record<string, string>>({});
+  const [showTaskReview, setShowTaskReview] = useState(false);
+  const [taskSuggestion, setTaskSuggestion] = useState<AINote | null>(null);
+  const [isPreparingTask, setIsPreparingTask] = useState(false);
+  const [isGeneratingTaskSuggestion, setIsGeneratingTaskSuggestion] = useState(false);
+  const [isSavingTaskDraft, setIsSavingTaskDraft] = useState(false);
+  const [taskSuggestionFailed, setTaskSuggestionFailed] = useState(false);
+  const taskSuggestionRequestRef = useRef(0);
 
-  const { showAiToast: showAiToastCtx, hideAiToast: hideAiToastCtx, aiToast } = React.useContext(HomeNavContext);
   const focusHighlightAnim = useRef(new Animated.Value(0)).current;
 
   const openAddTask = useCallback(()=>{
     // Instant open - reset animation value to 0 to prevent off-screen invisible modal freeze
     addTaskAnim.setValue(0);
+    setEditingTask(null);
+    setNewTaskContext('');
     setShowAddTask(true);
   },[addTaskAnim]);
 
   const closeAddTask = useCallback(()=>{
     setShowAddTask(false);
+    setEditingTask(null);
     setNewTaskTitle('');
+    setNewTaskContext('');
   },[]);
+
+  const openEditTask = useCallback((task: PersonalTask) => {
+    setEditingTask(task);
+    setNewTaskTitle(task.title || '');
+    setNewTaskBucket((task.bucket as any) || 'today');
+    setNewTaskPriority((task.priority as any) || 'medium');
+    setNewTaskType((task.taskType as any) || 'one-time');
+    setNewTaskDays(Array.isArray(task.daysOfWeek) && task.daysOfWeek.length ? task.daysOfWeek : [new Date().getDay()]);
+    setNewTaskAllDay(task.allDay === true);
+    setNewTaskDue(task.dueDate ? new Date(task.dueDate) : new Date());
+    if (task.dueDate) {
+      const due = new Date(task.dueDate);
+      setNewTaskTime(`${String(due.getHours()).padStart(2,'0')}:${String(due.getMinutes()).padStart(2,'0')}`);
+    }
+    addTaskAnim.setValue(0);
+    setShowAddTask(true);
+  }, [addTaskAnim]);
 
   const navigateToThread = useCallback((task: PersonalTask, clarifications?: Record<string,string>) => {
     router.push({
@@ -342,13 +602,53 @@ export default function HomeScreen() {
         taskBucket: task.bucket || 'inbox',
         taskType: task.taskType || 'one-time',
         taskCompleted: task.isCompleted ? 'true' : 'false',
+        dueDate: task.dueDate ? new Date(task.dueDate).toISOString() : '',
         clarifications: clarifications ? JSON.stringify(clarifications) : '',
       },
     });
   }, [router]);
 
+  const prepareTaskSuggestion = useCallback(async (
+    draft: PendingTaskDraft,
+    clarifications: Record<string, string>,
+  ) => {
+    const requestId = ++taskSuggestionRequestRef.current;
+    setPendingTaskDraft(draft);
+    setPendingClarificationAnswers(clarifications);
+    setShowClarification(false);
+    setShowTaskReview(true);
+    setTaskSuggestion(null);
+    setTaskSuggestionFailed(false);
+    setIsGeneratingTaskSuggestion(true);
+    try {
+      const token = await secureStorage.getItem(TOKEN_KEY);
+      if (!token) {
+        if (requestId === taskSuggestionRequestRef.current) setTaskSuggestionFailed(true);
+        return;
+      }
+      const suggestion = await generateTaskSuggestion({
+        taskTitle: draft.title,
+        taskType: draft.taskType,
+        priority: draft.priority,
+        dueDate: draft.dueDate,
+        clarifications,
+        notesContext: draft.notesContext,
+        token,
+      });
+      if (requestId === taskSuggestionRequestRef.current) {
+        setTaskSuggestion(suggestion);
+        setTaskSuggestionFailed(!suggestion);
+      }
+    } catch (error) {
+      console.warn('[HomeScreen] Task suggestion preparation failed:', error);
+      if (requestId === taskSuggestionRequestRef.current) setTaskSuggestionFailed(true);
+    } finally {
+      if (requestId === taskSuggestionRequestRef.current) setIsGeneratingTaskSuggestion(false);
+    }
+  }, []);
+
   const handleCreateTask = useCallback(async()=>{
-    if (!newTaskTitle.trim()) return;
+    if (!newTaskTitle.trim() || isPreparingTask) return;
     if (newTaskType === 'custom' && newTaskDays.length === 0) {
       showToast('Choose at least one day');
       return;
@@ -357,70 +657,119 @@ export default function HomeScreen() {
     const [h,m] = newTaskTime.split(':').map(Number);
     due.setHours(newTaskAllDay ? 0 : h, newTaskAllDay ? 0 : m, 0, 0);
 
-    // Save task immediately (offline-first)
-    const task = await taskService.createPersonalTask({
+    if (editingTask) {
+      const updated = await taskService.updatePersonalTask(editingTask.id, {
+        title: newTaskTitle.trim(),
+        bucket: newTaskBucket,
+        priority: newTaskPriority,
+        taskType: newTaskType,
+        daysOfWeek: newTaskType === 'custom' ? newTaskDays : undefined,
+        allDay: newTaskType === 'one-time' && newTaskAllDay,
+        dueDate: due.toISOString(),
+      });
+      if (updated) setTasks(prev => prev.map(item => item.id === updated.id ? updated : item));
+      closeAddTask();
+      showToast('Task updated');
+      return;
+    }
+
+    const draft: PendingTaskDraft = {
       title: newTaskTitle.trim(),
       bucket: newTaskBucket,
       priority: newTaskPriority,
       taskType: newTaskType,
-      daysOfWeek: newTaskType === 'custom' ? newTaskDays : undefined,
+      daysOfWeek: newTaskType === 'custom' ? newTaskDays : [],
       allDay: newTaskType === 'one-time' && newTaskAllDay,
       dueDate: due.toISOString(),
-    });
-    setTasks(prev=>[task,...prev]);
+      notesContext: newTaskContext.trim(),
+    };
+    setPendingTaskDraft(draft);
+    setPendingClarificationAnswers({});
     closeAddTask();
-    showToast('Task added!');
-    notificationService.scheduleTaskAlarm(task).catch(err => {
-      console.warn('[HomeScreen] Task alarm scheduling failed:', err);
-    });
-
-    // Fire-and-forget: pre-cache AI Note so it's ready when user views the task thread
-    secureStorage.getItem(TOKEN_KEY).then(tkn => {
-      if (tkn && task.id) {
-        fetchAINote({
-          taskId: task.id,
-          taskTitle: newTaskTitle.trim(),
-          taskType: newTaskType,
-          priority: newTaskPriority,
-          token: tkn,
-          forceRefresh: false,
-        }).catch(err => console.warn('[HomeScreen] AI Note pre-cache failed:', err));
-      }
-    }).catch(() => {});
-
-    // Check vagueness — if vague show clarification sheet, else go straight to thread
+    setIsPreparingTask(true);
     try {
       const token = await secureStorage.getItem(TOKEN_KEY);
-      const result = await checkVagueness(newTaskTitle.trim(), token || '');
-      if (result.isVague && result.questions.length > 0) {
-        setPendingTask(task);
+      const result = await checkVagueness(draft.title, token || '');
+      if (result.questions.length > 0) {
         setClarificationQuestions(result.questions);
         setShowClarification(true);
       } else {
-        // Not vague — navigate directly, AI note will generate without clarifications
-        navigateToThread(task);
+        await prepareTaskSuggestion(draft, {});
       }
-    } catch {
-      // If vagueness check fails, just navigate normally
-      navigateToThread(task);
+    } catch (error) {
+      console.warn('[HomeScreen] Task clarification check failed:', error);
+      await prepareTaskSuggestion(draft, {});
+    } finally {
+      setIsPreparingTask(false);
     }
-  },[newTaskTitle,newTaskBucket,newTaskPriority,newTaskType,newTaskDays,newTaskAllDay,newTaskDue,newTaskTime,closeAddTask,showToast,navigateToThread]);
+  },[editingTask,newTaskTitle,newTaskBucket,newTaskPriority,newTaskType,newTaskDays,newTaskAllDay,newTaskDue,newTaskTime,newTaskContext,isPreparingTask,closeAddTask,showToast,prepareTaskSuggestion]);
 
   const handleClarificationSubmit = useCallback((answers: Record<string,string>) => {
-    setShowClarification(false);
-    if (pendingTask) {
-      navigateToThread(pendingTask, answers);
-      setPendingTask(null);
-    }
-  }, [pendingTask, navigateToThread]);
+    if (pendingTaskDraft) void prepareTaskSuggestion(pendingTaskDraft, answers);
+    else setShowClarification(false);
+  }, [pendingTaskDraft, prepareTaskSuggestion]);
 
   const handleClarificationSkip = useCallback(() => {
-    setShowClarification(false);
-    if (pendingTask) {
-      navigateToThread(pendingTask);
-      setPendingTask(null);
+    if (pendingTaskDraft) void prepareTaskSuggestion(pendingTaskDraft, {});
+    else setShowClarification(false);
+  }, [pendingTaskDraft, prepareTaskSuggestion]);
+
+  const returnToTaskEditor = useCallback(() => {
+    taskSuggestionRequestRef.current += 1;
+    if (pendingTaskDraft) {
+      setNewTaskTitle(pendingTaskDraft.title);
+      setNewTaskBucket(pendingTaskDraft.bucket);
+      setNewTaskPriority(pendingTaskDraft.priority);
+      setNewTaskType(pendingTaskDraft.taskType);
+      setNewTaskDays(pendingTaskDraft.daysOfWeek.length ? pendingTaskDraft.daysOfWeek : [new Date().getDay()]);
+      setNewTaskAllDay(pendingTaskDraft.allDay);
+      const dueDate = new Date(pendingTaskDraft.dueDate);
+      setNewTaskDue(dueDate);
+      setNewTaskTime(`${String(dueDate.getHours()).padStart(2, '0')}:${String(dueDate.getMinutes()).padStart(2, '0')}`);
+      setNewTaskContext(pendingTaskDraft.notesContext);
     }
-  }, [pendingTask, navigateToThread]);
+    setShowTaskReview(false);
+    setPendingTaskDraft(null);
+    setTaskSuggestion(null);
+    setIsGeneratingTaskSuggestion(false);
+    setTaskSuggestionFailed(false);
+    addTaskAnim.setValue(0);
+    setShowAddTask(true);
+  }, [addTaskAnim, pendingTaskDraft]);
+
+  const confirmTaskDraft = useCallback(async (withoutAI = false) => {
+    if (!pendingTaskDraft || isSavingTaskDraft) return;
+    setIsSavingTaskDraft(true);
+    try {
+      const task = await taskService.createPersonalTask({
+        title: pendingTaskDraft.title,
+        bucket: pendingTaskDraft.bucket,
+        priority: pendingTaskDraft.priority,
+        taskType: pendingTaskDraft.taskType,
+        daysOfWeek: pendingTaskDraft.taskType === 'custom' ? pendingTaskDraft.daysOfWeek : undefined,
+        allDay: pendingTaskDraft.allDay,
+        dueDate: pendingTaskDraft.dueDate,
+      });
+      setTasks(previous => [task, ...previous]);
+      if (!withoutAI && taskSuggestion) {
+        await cacheGeneratedAINote(task.id, taskSuggestion, pendingClarificationAnswers);
+      }
+      notificationService.scheduleTaskAlarm(task).catch(error => {
+        console.warn('[HomeScreen] Task alarm scheduling failed:', error);
+      });
+      setShowTaskReview(false);
+      taskSuggestionRequestRef.current += 1;
+      setPendingTaskDraft(null);
+      setTaskSuggestion(null);
+      showToast('Task added');
+      navigateToThread(task, pendingClarificationAnswers);
+    } catch (error) {
+      console.error('[HomeScreen] Could not add reviewed task:', error);
+      showToast('Could not add the task. Please try again.');
+    } finally {
+      setIsSavingTaskDraft(false);
+    }
+  }, [pendingTaskDraft, isSavingTaskDraft, taskSuggestion, pendingClarificationAnswers, showToast, navigateToThread]);
 
   const pulseAnim=useRef(new Animated.Value(1)).current;
   useEffect(()=>{
@@ -485,8 +834,20 @@ export default function HomeScreen() {
 
   // ── Effects ────────────────────────────────────────────────────────────────
   useEffect(()=>{
-    taskService.getLocalTasks().then((loaded:PersonalTask[])=>{ setTasks(loaded); setLoading(false); });
+    taskService.getLocalTasks()
+      .then((loaded:PersonalTask[])=>{ setTasks(loaded); })
+      .catch(error => console.warn('[HomeScreen] Local task load failed:', error))
+      .finally(() => setLoading(false));
   },[]);
+
+  useEffect(() => {
+    if (!user?.id) {
+      setHomeReady(false);
+      return undefined;
+    }
+    setHomeReady(!loading && roomsReady && !roomTasksLoading);
+    return () => setHomeReady(false);
+  }, [loading, roomTasksLoading, roomsReady, setHomeReady, user?.id]);
 
   useEffect(() => {
     const unsubscribe = realtimeEvents.on('tasks:changed', async () => {
@@ -502,19 +863,51 @@ export default function HomeScreen() {
     setOpenAddTask(openAddTask);
   },[openAIChat,openAddTask,setOpenAIChat,setOpenAddTask]));
 
+  useFocusEffect(useCallback(() => {
+    loadUser().catch(error => console.warn('[HomeScreen] Failed to refresh profile:', error));
+    return undefined;
+  }, [loadUser]));
+
   const handleToggleComplete = useCallback(async(task:PersonalTask)=>{
-    const updated = await taskService.updatePersonalTask(task.id,{isCompleted:!task.isCompleted});
-    if (!updated) return;
-    setTasks(prev=>prev.map(t=>t.id===task.id?updated:t));
-    if (!task.isCompleted) {
-      // Trigger confetti based on priority
-      const priority = (task.priority || 'medium') as 'urgent'|'high'|'medium'|'low';
-      setConfettiPriority(priority);
-      setShowConfetti(true);
-      setTimeout(() => setShowConfetti(false), 2000);
-      showToast('Task completed!');
+    try {
+      if (!isSameDay(selectedDate, today)) {
+        showToast('You can only complete tasks for today');
+        return;
+      }
+      if (task.bucket === 'room' && task.roomId && task.roomId !== 'local') {
+        const completing = !task.isCompleted;
+        if (completing) await taskService.completeTask(task.roomId, task.id);
+        else await taskService.uncompleteTask(task.roomId, task.id);
+        setRoomTasksForDate(previous => {
+          const next = previous?.map(item => item.id === task.id
+            ? { ...item, isCompleted: completing, completedAt: completing ? new Date().toISOString() : undefined }
+            : item) || null;
+          if (next) {
+            roomDayTaskCache.set(
+              roomDayTaskKey(task.roomId, user?.id || '', selectedDate),
+              next.filter(item => item.roomId === task.roomId),
+            );
+          }
+          return next;
+        });
+        if (completing) showToast('Room task completed!');
+        return;
+      }
+
+      const updated = await taskService.updatePersonalTask(task.id,{isCompleted:!task.isCompleted});
+      if (!updated) return;
+      setTasks(prev=>prev.map(t=>t.id===task.id?updated:t));
+      if (!task.isCompleted) {
+        const priority = (task.priority || 'medium') as 'urgent'|'high'|'medium'|'low';
+        setConfettiPriority(priority);
+        setShowConfetti(true);
+        setTimeout(() => setShowConfetti(false), 2000);
+        showToast('Task completed!');
+      }
+    } catch (e) {
+      console.warn('[Home] toggleTask failed:', e);
     }
-  },[showToast]);
+  },[selectedDate, today, showToast, user?.id]);
 
   // Undo delete
   const [undoTask, setUndoTask] = useState<PersonalTask|null>(null);
@@ -558,6 +951,55 @@ export default function HomeScreen() {
     if (h<17) return 'Good afternoon';
     return 'Good evening';
   })();
+
+  const renderDayFilterChips = (compact = false) => {
+    const chips: Array<{
+      key: Exclude<DayFilter, null>;
+      label: string;
+      count: number;
+      color: string;
+      icon: keyof typeof Ionicons.glyphMap;
+    }> = [
+      {
+        key: 'pending',
+        label: pendingLabel,
+        count: dayBuckets.pending,
+        color: isPastSelected ? '#f59e0b' : isFutureSelected ? '#8b5cf6' : '#3b82f6',
+        icon: isPastSelected ? 'alert-circle' : isFutureSelected ? 'time' : 'play-circle',
+      },
+      { key: 'due', label: 'Due', count: dayBuckets.due, color: '#ef4444', icon: 'alarm' },
+      { key: 'done', label: 'Done', count: dayBuckets.done, color: '#22c55e', icon: 'checkmark-circle' },
+    ];
+
+    return (
+      <View style={[s.calBadgeRow, compact ? { flex: 1, justifyContent: 'flex-start' } : { marginTop: 10 }]}>
+        {chips.map(chip => {
+          const active = statusFilter === chip.key;
+          const empty = chip.count === 0;
+          return (
+            <TouchableOpacity
+              key={chip.key}
+              accessibilityRole="button"
+              accessibilityLabel={`${chip.label}, ${chip.count} task${chip.count === 1 ? '' : 's'}`}
+              accessibilityState={{ selected: active, disabled: empty && !active }}
+              disabled={empty && !active}
+              onPress={() => setStatusFilter(active ? null : chip.key)}
+              style={empty && !active ? { opacity: 0.35 } : undefined}
+            >
+              <View style={[s.calBadge, {
+                backgroundColor: chip.color + '20',
+                borderWidth: active ? 2 : 0,
+                borderColor: chip.color,
+              }]}>
+                <Ionicons name={chip.icon} size={10} color={chip.color} />
+                <Text style={[s.calBadgeText, { color: chip.color }]}>{chip.count} {chip.label.toLowerCase()}</Text>
+              </View>
+            </TouchableOpacity>
+          );
+        })}
+      </View>
+    );
+  };
 
   // ─── RENDER ────────────────────────────────────────────────────────────────
   return (
@@ -613,7 +1055,7 @@ export default function HomeScreen() {
 
       {/* ════ CALENDAR PULL-DOWN OVERLAY ════ */}
       {calPulled&&(
-        <Pressable onPress={pushCalUp} style={[StyleSheet.absoluteFillObject,{zIndex:49}]}> 
+        <Pressable onPress={pushCalUp} style={[StyleSheet.absoluteFillObject,{zIndex:49}]}>
           <BlurView intensity={40} tint={t.isDark ? 'dark' : 'light'} style={StyleSheet.absoluteFill} />
         </Pressable>
       )}
@@ -634,7 +1076,7 @@ export default function HomeScreen() {
             {weekDays.map((d,i)=>{
               const isSel=isSameDay(d,selectedDate);
               const isTod=isSameDay(d,today);
-              const has=taskDates.some(td=>isSameDay(td,d));
+              const has=hasActivityDate(d);
               return(
                 <TouchableOpacity key={i} style={s.weekCell} onPress={()=>{setSelectedDate(d);}}>
                   <Text style={[s.weekDayLabel,{color:isSel?t.primary:t.textHint,fontSize:9,fontWeight:'700',letterSpacing:0.8}]}>{DAY_NAMES[d.getDay()].slice(0,3).toUpperCase()}</Text>
@@ -684,7 +1126,7 @@ export default function HomeScreen() {
                   const d=new Date(calYear,calMonth,i+1);
                   const isSel=isSameDay(d,selectedDate);
                   const isTod=isSameDay(d,today);
-                  const has=taskDates.some(td=>isSameDay(td,d));
+                  const has=hasActivityDate(d);
                   return(
                     <TouchableOpacity key={i} style={s.monthCell} onPress={()=>{setSelectedDate(d);setCalView('week');}}>
                       <View style={[s.monthDayCircle,isSel&&{backgroundColor:t.primary},isTod&&!isSel&&{borderWidth:1.5,borderColor:t.primary}]}>
@@ -698,26 +1140,7 @@ export default function HomeScreen() {
             </View>
           )}
           {/* Task count badges */}
-          <View style={[s.calBadgeRow,{marginTop:10}]}>
-            <TouchableOpacity onPress={() => setStatusFilter(statusFilter === 'ongoing' ? null : 'ongoing')}>
-              <View style={[s.calBadge,{backgroundColor:taskStatusColors.ongoing.bg+'20',borderWidth:statusFilter==='ongoing'?2:0,borderColor:taskStatusColors.ongoing.bg}]}>
-                <Ionicons name={taskStatusColors.ongoing.icon} size={10} color={taskStatusColors.ongoing.bg}/>
-                <Text style={[s.calBadgeText,{color:taskStatusColors.ongoing.bg}]}>{ongoingCount} {taskStatusColors.ongoing.label.toLowerCase()}</Text>
-              </View>
-            </TouchableOpacity>
-            <TouchableOpacity onPress={() => setStatusFilter(statusFilter === 'upcoming' ? null : 'upcoming')}>
-              <View style={[s.calBadge,{backgroundColor:taskStatusColors.upcoming.bg+'20',borderWidth:statusFilter==='upcoming'?2:0,borderColor:taskStatusColors.upcoming.bg}]}>
-                <Ionicons name={taskStatusColors.upcoming.icon} size={10} color={taskStatusColors.upcoming.bg}/>
-                <Text style={[s.calBadgeText,{color:taskStatusColors.upcoming.bg}]}>{upcomingCount} {taskStatusColors.upcoming.label.toLowerCase()}</Text>
-              </View>
-            </TouchableOpacity>
-            <TouchableOpacity onPress={() => setStatusFilter(statusFilter === 'due' ? null : 'due')}>
-              <View style={[s.calBadge,{backgroundColor:taskStatusColors.due.bg+'20',borderWidth:statusFilter==='due'?2:0,borderColor:taskStatusColors.due.bg}]}>
-                <Ionicons name={taskStatusColors.due.icon} size={10} color={taskStatusColors.due.bg}/>
-                <Text style={[s.calBadgeText,{color:taskStatusColors.due.bg}]}>{dueCount} {taskStatusColors.due.label.toLowerCase()}</Text>
-              </View>
-            </TouchableOpacity>
-          </View>
+          {renderDayFilterChips()}
         </View>
       </Animated.View>
 
@@ -764,6 +1187,30 @@ export default function HomeScreen() {
           </TouchableOpacity>
         </View>}
 
+        {radarItems.length > 0 && (
+          <View style={[s.radarSection, { backgroundColor: `rgba(${t.surfRgb},0.62)`, borderColor: t.border }]}>
+            <View style={s.radarHeader}>
+              <View style={[s.radarIcon, { backgroundColor: `${t.primary}18` }]}><Ionicons name="compass-outline" size={17} color={t.primary} /></View>
+              <View style={{ flex: 1 }}>
+                <Text style={[s.radarTitle, { color: t.text }]}>On your Radar</Text>
+                <Text style={[s.radarSubtitle, { color: t.textHint }]}>Things you wanted to keep in mind</Text>
+              </View>
+              <TouchableOpacity onPress={() => router.push('/(home)/ai-chat')} hitSlop={8}><Text style={[s.radarAsk, { color: t.primary }]}>Ask Krios</Text></TouchableOpacity>
+            </View>
+            {radarItems.slice(0, 3).map(item => (
+              <View key={item.id} style={[s.radarRow, { borderTopColor: t.border }]}>
+                <View style={[s.radarDot, { backgroundColor: item.importance === 'high' ? '#f59e0b' : t.primary }]} />
+                <View style={{ flex: 1 }}>
+                  <Text style={[s.radarItemTitle, { color: t.text }]} numberOfLines={1}>{item.title}</Text>
+                  {!!item.intention?.title && <Text style={[s.radarLink, { color: t.textHint }]} numberOfLines={1}>{item.intention.title}</Text>}
+                </View>
+                <TouchableOpacity accessibilityLabel={`Snooze ${item.title}`} onPress={() => personalContextService.snoozeRadar(item.id).catch(() => {})} style={s.radarAction}><Ionicons name="time-outline" size={17} color={t.textHint} /></TouchableOpacity>
+                <TouchableOpacity accessibilityLabel={`Mark ${item.title} done`} onPress={() => personalContextService.completeRadar(item.id).catch(() => {})} style={s.radarAction}><Ionicons name="checkmark-circle-outline" size={20} color={t.success} /></TouchableOpacity>
+              </View>
+            ))}
+          </View>
+        )}
+
         {/* ── ALWAYS-VISIBLE WEEK STRIP + TASK BADGES with 3D depth ── */}
         <Skia3DCard width={W-40} height={calView==='month'?320:148} borderRadius={22} elevation="none" style={{marginHorizontal:0}}>
           <View style={[s.weekCard,{backgroundColor:t.isDark?'rgba(16,16,30,0.92)':'rgba(248,248,255,0.92)',borderColor:t.isDark?'rgba(99,102,241,0.2)':'rgba(99,102,241,0.15)',borderWidth:1,borderRadius:22}]}>
@@ -777,7 +1224,7 @@ export default function HomeScreen() {
                 {weekDays.map((d,i)=>{
                   const isSel=isSameDay(d,selectedDate);
                   const isTod=isSameDay(d,today);
-                  const has=taskDates.some(td=>isSameDay(td,d));
+                  const has=hasActivityDate(d);
                   return(
                     <TouchableOpacity key={i} onPress={()=>setSelectedDate(d)} activeOpacity={0.75}
                       style={{alignItems:'center',flex:1}}>
@@ -830,7 +1277,7 @@ export default function HomeScreen() {
                   const d=new Date(calYear,calMonth,i+1);
                   const isSel=isSameDay(d,selectedDate);
                   const isTod=isSameDay(d,today);
-                  const has=taskDates.some(td=>isSameDay(td,d));
+                  const has=hasActivityDate(d);
                   return(
                     <TouchableOpacity key={i} style={s.monthCell} onPress={()=>{setSelectedDate(d);setCalView('week');}}>
                       <View style={[s.monthDayCircle,{
@@ -851,26 +1298,7 @@ export default function HomeScreen() {
 
           {/* ── Bottom bump with chevron ── */}
           <View style={s.weekCardBump}>
-            <View style={[s.calBadgeRow,{flex:1,justifyContent:'flex-start'}]}>
-              <TouchableOpacity onPress={() => setStatusFilter(statusFilter === 'ongoing' ? null : 'ongoing')}>
-                <View style={[s.calBadge,{backgroundColor:taskStatusColors.ongoing.bg+'20',borderWidth:statusFilter==='ongoing'?2:0,borderColor:taskStatusColors.ongoing.bg}]}>
-                  <Ionicons name={taskStatusColors.ongoing.icon} size={9} color={taskStatusColors.ongoing.bg}/>
-                  <Text style={[s.calBadgeText,{color:taskStatusColors.ongoing.bg}]}>{ongoingCount} {taskStatusColors.ongoing.label.toLowerCase()}</Text>
-                </View>
-              </TouchableOpacity>
-              <TouchableOpacity onPress={() => setStatusFilter(statusFilter === 'upcoming' ? null : 'upcoming')}>
-                <View style={[s.calBadge,{backgroundColor:taskStatusColors.upcoming.bg+'20',borderWidth:statusFilter==='upcoming'?2:0,borderColor:taskStatusColors.upcoming.bg}]}>
-                  <Ionicons name={taskStatusColors.upcoming.icon} size={9} color={taskStatusColors.upcoming.bg}/>
-                  <Text style={[s.calBadgeText,{color:taskStatusColors.upcoming.bg}]}>{upcomingCount} {taskStatusColors.upcoming.label.toLowerCase()}</Text>
-                </View>
-              </TouchableOpacity>
-              <TouchableOpacity onPress={() => setStatusFilter(statusFilter === 'due' ? null : 'due')}>
-                <View style={[s.calBadge,{backgroundColor:taskStatusColors.due.bg+'20',borderWidth:statusFilter==='due'?2:0,borderColor:taskStatusColors.due.bg}]}>
-                  <Ionicons name={taskStatusColors.due.icon} size={9} color={taskStatusColors.due.bg}/>
-                  <Text style={[s.calBadgeText,{color:taskStatusColors.due.bg}]}>{dueCount} {taskStatusColors.due.label.toLowerCase()}</Text>
-                </View>
-              </TouchableOpacity>
-            </View>
+            {renderDayFilterChips(true)}
             <TouchableOpacity onPress={()=>setCalView(v=>v==='week'?'month':'week')} style={s.bumpChevron}>
               <Ionicons name={calView==='week'?'chevron-down':'chevron-up'} size={16} color={t.textHint}/>
             </TouchableOpacity>
@@ -907,12 +1335,34 @@ export default function HomeScreen() {
           </View>
         ):(
           <View style={s.timelineSection}>
-            {tasksForDate.map((task,idx)=>{
+            {roomTasksForSelectedDate.length > 0 && (
+              <TouchableOpacity
+                onPress={() => setRoomTasksExpanded(value => !value)}
+                activeOpacity={0.8}
+                style={[s.roomPlanSummary, { backgroundColor: `rgba(${t.surfRgb},0.72)`, borderColor: t.border }]}
+              >
+                <View style={[s.roomPlanIcon, { backgroundColor: 'rgba(99,102,241,0.14)' }]}>
+                  <Ionicons name="people-outline" size={16} color={t.primary} />
+                </View>
+                <View style={{ flex: 1 }}>
+                  <Text style={[s.roomPlanTitle, { color: t.text }]}>
+                    {roomTasksForSelectedDate.length} room {roomTasksForSelectedDate.length === 1 ? 'task' : 'tasks'}
+                  </Text>
+                  <Text style={[s.roomPlanMeta, { color: t.textHint }]} numberOfLines={1}>
+                    {roomNamesForDate.join(' · ')}
+                  </Text>
+                </View>
+                <Ionicons name={roomTasksExpanded ? 'chevron-up' : 'chevron-down'} size={18} color={t.textHint} />
+              </TouchableOpacity>
+            )}
+            {(roomTasksExpanded ? tasksForDate : personalTasksForDate).map((task,idx)=>{
               const p=PRIORITY[task.priority||'medium'] ?? PRIORITY['medium'];
               const bc=BUCKET_COLOR[task.bucket||'inbox'];
-              const timeStr=task.dueDate?new Date(task.dueDate).toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'}):idx===0?'Now':'Later';
-              const statusLabel=task.isCompleted?'Done':'Active';
-              const statusColor=task.isCompleted?t.success:t.primary;
+              const timeStr=task.dueDate?new Date(task.dueDate).toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'}):(selectedDayKey!==nowDayKey?'—':idx===0?'Now':'Later');
+              // A day you completed is always "Done", even when that day is in
+              // the past. Otherwise: past = Missed, future = Upcoming, today = Active.
+              const statusLabel=task.isCompleted?'Done':isPastSelected?'Missed':isFutureSelected?'Upcoming':'Active';
+              const statusColor=task.isCompleted?t.success:isPastSelected?t.warning:t.primary;
               // Priority-based sizing (like reference image)
               const priority = task.priority || 'medium';
               const cardScale = priority === 'high' ? 1.08 : priority === 'low' ? 0.94 : 1;
@@ -923,7 +1373,13 @@ export default function HomeScreen() {
               return(
                 <TouchableOpacity
                   key={task.id}
-                  onPress={()=>openTaskSheet(task)}
+                  onPress={() => {
+                    if (task.bucket === 'room' && task.roomId) {
+                      router.push({ pathname: '/(home)/room-detail', params: { roomId: task.roomId } });
+                    } else {
+                      openTaskSheet(task);
+                    }
+                  }}
                   onLongPress={() => openTaskOptions(task)}
                   delayLongPress={250}
                   activeOpacity={0.82}
@@ -953,7 +1409,9 @@ export default function HomeScreen() {
                         <View style={[s.tlStatusBadge,{backgroundColor:statusColor+'20',paddingHorizontal:priority==='high'?10:8}]}>
                           <Text style={[s.tlStatusText,{color:statusColor,fontSize:priority==='high'?11:10}]}>{statusLabel}</Text>
                         </View>
-                        <TouchableOpacity onPress={()=>handleToggleComplete(task)} style={[s.checkBtn,{
+                        <Pressable onPress={() => {
+                          handleToggleComplete(task);
+                        }} hitSlop={{ top: 12, bottom: 12, left: 12, right: 12 }} style={[s.checkBtn,{
                           borderColor:task.isCompleted?p.color:t.border,
                           backgroundColor:task.isCompleted?p.color:'transparent',
                           width:priority==='high'?26:priority==='low'?20:22,
@@ -962,7 +1420,7 @@ export default function HomeScreen() {
                           borderWidth:priority==='high'?2.5:2
                         }]}>
                           {task.isCompleted&&<Ionicons name="checkmark" size={priority==='high'?14:priority==='low'?10:12} color="#fff"/>}
-                        </TouchableOpacity>
+                        </Pressable>
                       </View>
                       <Text style={[s.tlCardTitle,{
                         color:t.text,
@@ -1139,28 +1597,30 @@ export default function HomeScreen() {
         <Text style={s.toastText}>{toast}</Text>
       </Animated.View>
 
-      {/* ════ AI PREDICTIVE TOAST ═════ */}
-      {aiToast && (
-        <AIBlobToast
-          visible={!!showAiToastCtx}
-          message={aiToast.message}
-          actionLabel={aiToast.action}
-          onAction={() => {
-            hideAiToastCtx();
-            openFocus();
-          }}
-          onClose={hideAiToastCtx}
-        />
-      )}
-
       {/* ════ AI CLARIFICATION SHEET ════ */}
 
       <AIClarificationSheet
         visible={showClarification}
-        taskTitle={pendingTask?.title || ''}
+        taskTitle={pendingTaskDraft?.title || ''}
         questions={clarificationQuestions}
         onSubmit={handleClarificationSubmit}
         onSkip={handleClarificationSkip}
+      />
+      <PersonalTaskReviewSheet
+        visible={showTaskReview && !!pendingTaskDraft}
+        taskTitle={pendingTaskDraft?.title || ''}
+        scheduleLabel={pendingTaskDraft ? taskDraftScheduleLabel(pendingTaskDraft) : ''}
+        priorityLabel={pendingTaskDraft ? PRIORITY[pendingTaskDraft.priority].label : 'Medium'}
+        note={taskSuggestion}
+        isGenerating={isGeneratingTaskSuggestion}
+        isSaving={isSavingTaskDraft}
+        generationFailed={taskSuggestionFailed}
+        onConfirm={() => void confirmTaskDraft()}
+        onEdit={returnToTaskEditor}
+        onRetry={() => {
+          if (pendingTaskDraft) void prepareTaskSuggestion(pendingTaskDraft, pendingClarificationAnswers);
+        }}
+        onAddWithoutAI={() => void confirmTaskDraft(true)}
       />
 
       {/* ════ UNDO DELETE TOAST ════ */}
@@ -1197,8 +1657,8 @@ export default function HomeScreen() {
               </View>
               <View style={[s.addTaskHeader,{borderBottomColor:`rgba(${t.surfRgb},0.5)`}]}>
                 <View>
-                  <Text style={[s.addTaskBigTitle,{color:t.text}]}>New Task</Text>
-                  <Text style={[s.addTaskSubtitle,{color:t.textSub}]}>Add it to your plan</Text>
+                 <Text style={[s.addTaskBigTitle,{color:t.text}]}>{editingTask ? 'Edit Task' : 'New Task'}</Text>
+                 <Text style={[s.addTaskSubtitle,{color:t.textSub}]}>{editingTask ? 'Update the details' : 'Add it to your plan'}</Text>
                 </View>
                 <TouchableOpacity onPress={closeAddTask} style={[s.addTaskClose,{backgroundColor:`rgba(${t.surfRgb},0.6)`,borderColor:t.border}]}>
                   <Ionicons name="close" size={18} color={t.text}/>
@@ -1218,6 +1678,19 @@ export default function HomeScreen() {
               />
               <ScrollView contentContainerStyle={{padding:20,gap:16,paddingBottom:40}} showsVerticalScrollIndicator={false} keyboardShouldPersistTaps="handled">
                 <TextInput style={[s.addTaskInput,{backgroundColor:`rgba(${t.surfRgb},0.5)`,borderColor:t.border,color:t.text}]} value={newTaskTitle} onChangeText={setNewTaskTitle} placeholder="What needs to be done?" placeholderTextColor={t.textHint} autoFocus={showAddTask} multiline returnKeyType="done"/>
+                {!editingTask && (
+                  <TextInput
+                    style={[s.addTaskContextInput,{backgroundColor:`rgba(${t.surfRgb},0.35)`,borderColor:t.border,color:t.text}]}
+                    value={newTaskContext}
+                    onChangeText={setNewTaskContext}
+                    placeholder="Anything Krios should account for? (optional)"
+                    placeholderTextColor={t.textHint}
+                    multiline
+                    maxLength={500}
+                    textAlignVertical="top"
+                    accessibilityLabel="Optional task context for Krios"
+                  />
+                )}
                 <Text style={[s.addTaskLabel,{color:t.textSub}]}>REPEAT</Text>
                 <View style={s.chipRow}>
                   {([
@@ -1278,9 +1751,11 @@ export default function HomeScreen() {
                     </TouchableOpacity>
                   ))}
                 </View>
-                <TouchableOpacity onPress={handleCreateTask} disabled={!newTaskTitle.trim()} style={[s.addTaskSubmit,{backgroundColor:newTaskTitle.trim()?t.primary:'rgba(99,102,241,0.3)',marginBottom:insets.bottom+8}]}>
-                  <Text style={s.addTaskSubmitText}>Add Task</Text>
-                  <Ionicons name="add-circle" size={18} color="#fff"/>
+                <TouchableOpacity onPress={handleCreateTask} disabled={!newTaskTitle.trim() || isPreparingTask} style={[s.addTaskSubmit,{backgroundColor:newTaskTitle.trim()?t.primary:'rgba(99,102,241,0.3)',marginBottom:insets.bottom+8,opacity:isPreparingTask?0.72:1}]}>
+                   {isPreparingTask
+                     ? <ActivityIndicator size="small" color="#fff"/>
+                     : <Text style={s.addTaskSubmitText}>{editingTask ? 'Save Changes' : 'Review task'}</Text>}
+                  {!isPreparingTask && <Ionicons name={editingTask ? 'checkmark-circle-outline' : 'arrow-forward-circle-outline'} size={18} color="#fff"/>}
                 </TouchableOpacity>
               </ScrollView>
             </View>
@@ -1303,7 +1778,7 @@ export default function HomeScreen() {
             onPress={() => {
               if (taskOptionsTarget) {
                 closeTaskOptions();
-                openTaskSheet(taskOptionsTarget);
+                openEditTask(taskOptionsTarget);
               }
             }}
           >
@@ -1416,6 +1891,10 @@ const s = StyleSheet.create({
   taskMetaText:      { fontSize:11 },
   priorityDot:       { width:6, height:6, borderRadius:3 },
   taskDesc:          { fontSize:12, lineHeight:17, marginTop:5, opacity:0.7 },
+  roomPlanSummary:   { flexDirection:'row', alignItems:'center', gap:10, borderRadius:16, borderWidth:1, padding:12, marginBottom:10 },
+  roomPlanIcon:      { width:32, height:32, borderRadius:16, alignItems:'center', justifyContent:'center' },
+  roomPlanTitle:     { fontSize:13, fontWeight:'800' },
+  roomPlanMeta:      { fontSize:11, marginTop:2 },
   taskChevronArea:   { alignItems:'center', gap:3 },
   threadBadge:       { minWidth:16, height:16, borderRadius:8, alignItems:'center', justifyContent:'center', paddingHorizontal:3 },
   threadBadgeText:   { color:'#fff', fontSize:9, fontWeight:'700' },
@@ -1461,6 +1940,17 @@ const s = StyleSheet.create({
   homeGuideBody:     { fontSize:13, marginTop:7, marginBottom:14 },
   homeGuideRow:      { flexDirection:'row', alignItems:'center', gap:12, paddingVertical:8 },
   homeGuideButton:   { alignItems:'center', borderRadius:14, paddingVertical:13, marginTop:16 },
+  radarSection:      { borderRadius:18, borderWidth:StyleSheet.hairlineWidth, padding:14, marginBottom:14 },
+  radarHeader:       { flexDirection:'row', alignItems:'center', gap:10, paddingBottom:8 },
+  radarIcon:         { width:34, height:34, borderRadius:12, alignItems:'center', justifyContent:'center' },
+  radarTitle:        { fontSize:15, fontWeight:'800' },
+  radarSubtitle:     { fontSize:11, marginTop:1 },
+  radarAsk:          { fontSize:12, fontWeight:'800' },
+  radarRow:          { flexDirection:'row', alignItems:'center', gap:9, paddingTop:10, marginTop:4, borderTopWidth:StyleSheet.hairlineWidth },
+  radarDot:          { width:7, height:7, borderRadius:4 },
+  radarItemTitle:    { fontSize:13, fontWeight:'700' },
+  radarLink:         { fontSize:10, marginTop:2 },
+  radarAction:       { width:32, height:32, alignItems:'center', justifyContent:'center' },
 
   // Sheets
   sheet:             { position:'absolute', top:0, left:0, right:0, height:'100%', zIndex:80 },
@@ -1489,6 +1979,7 @@ const s = StyleSheet.create({
   addTaskSubtitle:   { fontSize:13, opacity:0.6, marginTop:2 },
   addTaskClose:      { width:34, height:34, borderRadius:17, alignItems:'center', justifyContent:'center', borderWidth:1 },
   addTaskInput:      { borderRadius:16, borderWidth:1, paddingHorizontal:16, paddingVertical:14, fontSize:16, minHeight:52, fontWeight:'500' },
+  addTaskContextInput: { borderRadius:14, borderWidth:1, paddingHorizontal:14, paddingVertical:12, fontSize:13, minHeight:64, lineHeight:19 },
   addTaskLabel:      { fontSize:10, fontWeight:'700', letterSpacing:1, textTransform:'uppercase', marginBottom:-8 },
   chipRow:           { flexDirection:'row', flexWrap:'wrap', gap:8 },
   chip:              { paddingHorizontal:14, paddingVertical:7, borderRadius:20, borderWidth:1.5, flexDirection:'row', alignItems:'center', gap:6 },

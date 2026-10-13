@@ -10,6 +10,7 @@ import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { View, Text, StyleSheet, TouchableOpacity } from 'react-native';
 import Animated, { FadeInRight, FadeOutLeft } from 'react-native-reanimated';
 import { Ionicons } from '@expo/vector-icons';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useTheme } from '../../context/ThemeContext';
 import { Task, RoomMember } from '../../types/room';
 
@@ -38,6 +39,10 @@ interface RoomPulseProps {
 
 const RoomPulse: React.FC<RoomPulseProps> = ({ tasks, members, currentUserId, onViewActivity }) => {
   const { isDark } = useTheme();
+  // This pill is a sticky footer, so it sits directly over the system navigation
+  // bar without this. The scroll view's extra padding only pushed content clear of
+  // it; it did not move the pill, which is what overlapped the nav buttons.
+  const insets = useSafeAreaInsets();
 
   const pulseItems = useMemo<PulseItem[]>(() => {
     const items: PulseItem[] = [];
@@ -76,7 +81,7 @@ const RoomPulse: React.FC<RoomPulseProps> = ({ tasks, members, currentUserId, on
   if (!item) return null;
 
   return (
-    <View style={styles.container}>
+    <View style={[styles.container, { paddingBottom: insets.bottom }]}>
       <Animated.View
         key={item.id}
         entering={FadeInRight.duration(250)}

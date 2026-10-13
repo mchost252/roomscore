@@ -24,8 +24,8 @@ import { useTheme } from '../../context/ThemeContext';
 import { useBubbleStore, BubbleStyle } from '../../src/store/useBubbleStore';
 import MinimalBubble from '../../components/messaging/MinimalBubble';
 import {
-  GlassBubble, NeonBubble, GradientBubble, LiquidBubble, CyberBubble,
-  OutlineBubble, ShadowBubble, PixelBubble, HologramBubble, CosmicBubble,
+  GlassBubble, NeonBubble, GradientBubble, OutlineBubble, ShadowBubble,
+  PixelBubble, CosmicBubble,
 } from '../../components/messaging/BubbleStyles';
 
 type ThemeOption = { key: 'light' | 'dark' | 'system'; label: string; icon: keyof typeof Ionicons.glyphMap };
@@ -45,12 +45,9 @@ const BUBBLE_OPTIONS: { key: BubbleStyle; label: string }[] = [
   { key: 'glass',    label: 'Glass' },
   { key: 'neon',     label: 'Neon' },
   { key: 'gradient', label: 'Gradient' },
-  { key: 'liquid',   label: 'Liquid' },
-  { key: 'cyber',    label: 'Cyber' },
   { key: 'outline',  label: 'Outline' },
   { key: 'shadow',   label: 'Shadow' },
   { key: 'pixel',    label: 'Pixel' },
-  { key: 'hologram', label: 'Hologram' },
   { key: 'cosmic',   label: 'Cosmic' },
 ];
 
@@ -61,12 +58,9 @@ function BubblePreview({ style }: { style: BubbleStyle }) {
     case 'glass':    return <GlassBubble isMine>{inner}</GlassBubble>;
     case 'neon':     return <NeonBubble isMine>{inner}</NeonBubble>;
     case 'gradient': return <GradientBubble isMine>{inner}</GradientBubble>;
-    case 'liquid':   return <LiquidBubble isMine>{inner}</LiquidBubble>;
-    case 'cyber':    return <CyberBubble isMine>{inner}</CyberBubble>;
     case 'outline':  return <OutlineBubble isMine>{inner}</OutlineBubble>;
     case 'shadow':   return <ShadowBubble isMine>{inner}</ShadowBubble>;
     case 'pixel':    return <PixelBubble isMine>{inner}</PixelBubble>;
-    case 'hologram': return <HologramBubble isMine>{inner}</HologramBubble>;
     case 'cosmic':   return <CosmicBubble isMine>{inner}</CosmicBubble>;
     default:         return <MinimalBubble isMine>{inner}</MinimalBubble>;
   }

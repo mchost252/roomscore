@@ -9,7 +9,6 @@
  */
 
 import { useState, useEffect, useCallback, useRef, useMemo } from 'react';
-import { useFocusEffect } from 'expo-router';
 import { Room, Task, RoomMember } from '../../types/room';
 import { roomStorage, getRoomDb } from '../../db/roomDb';
 import { RoomService } from '../../services/roomService';
@@ -20,18 +19,27 @@ import { useAuth } from '../../context/AuthContext';
 
 const roomKey = (id: string) => `room_${id}`;
 const tasksKey = (id: string) => `tasks_${id}`;
+const tasksDateKey = (id: string) => `tasks_date_${id}`;
 const membersKey = (id: string) => `members_${id}`;
+
+function localDayKey(date: Date): string {
+  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
+}
 
 // ─── Cache Helpers ──────────────────────────────────────────
 
-function getQuickCache(roomId: string) {
+function getQuickCache(roomId: string, dateKey: string) {
   try {
     const r = roomStorage.getString(roomKey(roomId));
     const t = roomStorage.getString(tasksKey(roomId));
     const m = roomStorage.getString(membersKey(roomId));
+    const cachedFor = roomStorage.getString(tasksDateKey(roomId));
+    // The task list is date-scoped: GET /rooms/:id/tasks only returns the
+    // current day, so a cache written for another day must not be reused.
+    const tasks = cachedFor && cachedFor === dateKey && t ? JSON.parse(t) : [];
     return {
       room: r ? JSON.parse(r) : null,
-      tasks: t ? JSON.parse(t) : [],
+      tasks,
       members: m ? JSON.parse(m) : []
     };
   } catch { return { room: null, tasks: [], members: [] }; }
@@ -96,12 +104,15 @@ async function syncToSQLite(roomId: string, room: Room, tasks: Task[], members: 
   }
 }
 
-export function useRoomDetail(roomId: string) {
+export function useRoomDetail(roomId: string, date: Date = new Date(), viewerId?: string) {
   const { user } = useAuth();
   const isMounted = useRef(true);
+  const requestGenerationRef = useRef(0);
+  const dateKey = localDayKey(date);
+  const activeUserId = viewerId || user?.id;
 
   // Quick Cache (MMKV)
-  const quick = useMemo(() => getQuickCache(roomId), [roomId]);
+  const quick = useMemo(() => getQuickCache(roomId, dateKey), [roomId, dateKey]);
   
   const [room, setRoom] = useState<Room | null>(quick.room);
   const [tasks, setTasks] = useState<Task[]>(quick.tasks);
@@ -124,41 +135,75 @@ export function useRoomDetail(roomId: string) {
   const persist = useCallback((r: Room | null, t: Task[], m: RoomMember[]) => {
     if (r) roomStorage.set(roomKey(roomId), JSON.stringify(r));
     roomStorage.set(tasksKey(roomId), JSON.stringify(t));
+    roomStorage.set(tasksDateKey(roomId), localDayKey(date));
     roomStorage.set(membersKey(roomId), JSON.stringify(m));
     if (r) syncToSQLite(roomId, r, t, m);
-  }, [roomId]);
+  }, [roomId, date]);
 
   const fetchFromAPI = useCallback(async (silent = false) => {
     if (!roomId) return;
+    const requestGeneration = ++requestGenerationRef.current;
     if (!silent) setLoading(true);
 
     try {
-      const [roomData, tasksData, membersData] = await Promise.all([
-        RoomService.getRoom(roomId),
-        taskService.getTasks(roomId),
-        RoomService.getRoomMembers(roomId),
+      const [snapshot, tasksData] = await Promise.all([
+        RoomService.getRoomSnapshot(roomId),
+        // The plain tasks endpoint only returns today. For any other selected
+        // day we must ask the calendar endpoint, which returns that day's
+        // occurrences plus that day's completions.
+        taskService.getTasksForDate(roomId, date, activeUserId),
       ]);
 
-      if (!isMounted.current) return;
+      if (
+        !isMounted.current ||
+        requestGeneration !== requestGenerationRef.current
+      ) return;
 
-      setRoom(roomData);
+      setRoom(snapshot.room);
       setTasks(tasksData);
-      setMembers(membersData);
-      persist(roomData, tasksData, membersData);
+      setMembers(snapshot.members);
+      persist(snapshot.room, tasksData, snapshot.members);
     } catch (error) {
       console.error('[useRoomDetail] API fetch failed:', error);
     } finally {
-      if (isMounted.current) {
+      if (
+        isMounted.current &&
+        requestGeneration === requestGenerationRef.current
+      ) {
         setLoading(false);
         setRefreshing(false);
       }
     }
-  }, [roomId, persist]);
+  }, [roomId, persist, date, activeUserId]);
 
   useEffect(() => {
-    fetchFromAPI(!!room);
-    return () => { isMounted.current = false; };
-  }, [fetchFromAPI]);
+    isMounted.current = true;
+    setRoom(quick.room);
+    setTasks(quick.tasks);
+    setMembers(quick.members);
+    setLoading(!quick.room);
+    fetchFromAPI(!!quick.room);
+    return () => {
+      isMounted.current = false;
+      requestGenerationRef.current += 1;
+    };
+  }, [fetchFromAPI, quick]);
+
+  // Snapshot-only refresh. Role changes must not drag the date-scoped task
+  // list along with them, so this deliberately bypasses `fetchFromAPI`.
+  const refreshRoomSnapshot = useCallback(async () => {
+    if (!roomId) return;
+    try {
+      const snapshot = await RoomService.getRoomSnapshot(roomId);
+      if (!isMounted.current) return;
+      setRoom(snapshot.room);
+      setMembers(snapshot.members);
+      roomStorage.set(roomKey(roomId), JSON.stringify(snapshot.room));
+      roomStorage.set(membersKey(roomId), JSON.stringify(snapshot.members));
+    } catch (error) {
+      console.error('[useRoomDetail] Snapshot refresh failed:', error);
+    }
+  }, [roomId]);
 
   // WebSocket Live Updates
   useEffect(() => {
@@ -269,12 +314,47 @@ export function useRoomDetail(roomId: string) {
 
     const onMemberRoleChanged = (data: any) => {
       if (data.roomId !== roomId) return;
-      const targetUserId = data.userId || data.user?.id || data.user?._id;
-      if (!targetUserId || !data.role) return;
+      const targetUserId = data.userId || data.user?.id || data.user?._id || data.member?.userId || data.member?.id;
+      const nextRole = data.role || data.newRole || data.member?.role || data.user?.role;
+      if (!targetUserId || !nextRole) return;
 
       setMembers(prev => {
         const next = prev.map(m =>
-          m.userId === targetUserId || m.id === targetUserId ? { ...m, role: data.role } : m,
+          m.userId === targetUserId || m.id === targetUserId ? { ...m, role: nextRole } : m,
+        );
+        roomStorage.set(membersKey(roomId), JSON.stringify(next));
+        return next;
+      });
+      if (targetUserId === user?.id) {
+        setRoom(prev => {
+          if (!prev) return prev;
+          const next = { ...prev, userRole: nextRole };
+          roomStorage.set(roomKey(roomId), JSON.stringify(next));
+          return next;
+        });
+      }
+    };
+
+    // Sent only to the affected user, so it is the one signal that survives
+    // when the room-channel broadcast is missed (e.g. socket not in the room).
+    // Without it, a demotion can leave the admin UI up until a manual refresh.
+    const onSelfRoleChanged = (data: any) => {
+      if (data?.roomId !== roomId) return;
+      const nextRole = data?.role;
+      if (!nextRole || nextRole === 'owner') return;
+
+      setRoom(prev => {
+        if (!prev) return prev;
+        const next = { ...prev, userRole: nextRole };
+        roomStorage.set(roomKey(roomId), JSON.stringify(next));
+        return next;
+      });
+
+      setMembers(prev => {
+        const selfId = user?.id;
+        if (!selfId) return prev;
+        const next = prev.map(m =>
+          m.userId === selfId || m.id === selfId ? { ...m, role: nextRole } : m,
         );
         roomStorage.set(membersKey(roomId), JSON.stringify(next));
         return next;
@@ -356,6 +436,11 @@ export function useRoomDetail(roomId: string) {
       realtimeEvents.on('member:left', removeUserFromRoomState),
       realtimeEvents.on('member:kicked', removeUserFromRoomState),
       realtimeEvents.on('member:roleChanged', onMemberRoleChanged),
+      realtimeEvents.on('room:roleChanged', onSelfRoleChanged),
+      realtimeEvents.on('room:membersUpdated', (data: any) => {
+        if (data?.roomId !== roomId) return;
+        fetchFromAPI(true);
+      }),
       realtimeEvents.on('room:expired', (data) => {
         if (data?.roomId === roomId) fetchFromAPI(true);
       }),
@@ -396,10 +481,20 @@ export function useRoomDetail(roomId: string) {
     });
   }, [roomId]);
 
+  const patchMemberRole = useCallback((memberId: string, role: string) => {
+    setMembers(prev => {
+      const next = prev.map(m =>
+        m.userId === memberId || m.id === memberId ? { ...m, role } as RoomMember : m,
+      );
+      roomStorage.set(membersKey(roomId), JSON.stringify(next));
+      return next;
+    });
+  }, [roomId]);
+
   return {
     room, tasks, members, activeTasks,
     loading, refreshing, isOwner, canManageRoom,
     userId: user?.id || '',
-    refresh, addTask, updateTask, updateRoom,
+    refresh, addTask, updateTask, updateRoom, patchMemberRole,
   };
 }

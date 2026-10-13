@@ -1,6 +1,5 @@
 ﻿import { io, Socket } from 'socket.io-client';
 import NetInfo from '@react-native-community/netinfo';
-import sqliteService from './sqliteService';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import realtimeEvents from './realtimeEvents';
 
@@ -38,6 +37,8 @@ class SyncEngine {
   private token: string | null = null;
   private joinedRoomIds = new Set<string>();
   private subscribedUserStatusIds = new Set<string>();
+  private pendingRealtimeEmits: Array<{ event: string; data: any }> = [];
+  private networkUnsubscribe: (() => void) | null = null;
 
   /**
    * Initialize sync engine
@@ -57,7 +58,8 @@ class SyncEngine {
     // Load offline queue from storage
     await this.loadSyncQueue();
 
-    // Setup network monitoring
+    // Keep exactly one NetInfo subscription for the app lifetime. Reinitializing
+    // after token refresh must not multiply reconnect attempts and queue flushes.
     this.setupNetworkMonitoring();
 
     // Connect to WebSocket
@@ -80,7 +82,10 @@ class SyncEngine {
       auth: { token: this.token },
       transports: ['websocket', 'polling'],
       upgrade: true,
-      reconnection: false, // We handle reconnection manually - only reconnect when internet is back
+      reconnection: true,
+      reconnectionAttempts: Infinity,
+      reconnectionDelay: 1000,
+      reconnectionDelayMax: 10000,
       timeout: 30000, // 30 seconds for Railway/Neon cold starts
     });
 
@@ -88,6 +93,7 @@ class SyncEngine {
     this.socket.on('connect', () => {
       console.log('ðŸ”Œ WebSocket connected');
       this.reconnectAttempts = 0;
+      this.handleEvent('socket:connected', undefined);
       // Request fresh online list (helps after reconnects)
       try { this.socket?.emit('users:getOnline'); } catch {}
       this.joinedRoomIds.forEach((roomId) => {
@@ -96,11 +102,16 @@ class SyncEngine {
       this.subscribedUserStatusIds.forEach((userId) => {
         try { this.socket?.emit('dm:subscribe', userId); } catch {}
       });
+      const pending = this.pendingRealtimeEmits.splice(0);
+      pending.forEach(({ event, data }) => {
+        try { this.socket?.emit(event, data); } catch {}
+      });
       this.processSyncQueue(); // Sync any offline changes
     });
 
     this.socket.on('disconnect', (reason) => {
       console.log('ðŸ”Œ WebSocket disconnected:', reason);
+      this.handleEvent('socket:disconnected', { reason });
     });
 
     this.socket.on('connect_error', (error) => {
@@ -155,8 +166,14 @@ class SyncEngine {
     if (!this.socket) return;
 
     // Room events
+    this.socket.on('chat:message', (data) => this.handleEvent('chat:message', data));
+    this.socket.on('chat:read', (data) => this.handleEvent('chat:read', data));
+    this.socket.on('chat:deleted', (data) => this.handleEvent('chat:deleted', data));
+    this.socket.on('chat:reaction', (data) => this.handleEvent('chat:reaction', data));
+    this.socket.on('room:chat:reaction', (data) => this.handleEvent('room:chat:reaction', data));
     this.socket.on('room:created', (data) => this.handleEvent('room:created', data));
     this.socket.on('room:updated', (data) => this.handleEvent('room:updated', data));
+    this.socket.on('room:chatLockChanged', (data) => this.handleEvent('room:chatLockChanged', data));
     this.socket.on('room:deleted', (data) => this.handleEvent('room:deleted', data));
     this.socket.on('room:expired', (data) => this.handleEvent('room:expired', data));
     this.socket.on('room:joinApproved', (data) => this.handleEvent('room:joinApproved', data));
@@ -187,9 +204,19 @@ class SyncEngine {
     this.socket.on('personal_task:created', (data) => this.handleEvent('personal_task:created', data));
     this.socket.on('personal_task:updated', (data) => this.handleEvent('personal_task:updated', data));
     this.socket.on('personal_task:deleted', (data) => this.handleEvent('personal_task:deleted', data));
+    this.socket.on('intention:created', (data) => this.handleEvent('intention:created', data));
+    this.socket.on('intention:updated', (data) => this.handleEvent('intention:updated', data));
+    this.socket.on('intention:deleted', (data) => this.handleEvent('intention:deleted', data));
+    this.socket.on('radar:created', (data) => this.handleEvent('radar:created', data));
+    this.socket.on('radar:updated', (data) => this.handleEvent('radar:updated', data));
     
     // Thread events
     this.socket.on('thread:message', (data) => this.handleEvent('thread:message', data));
+    this.socket.on('thread:node_created', (data) => this.handleEvent('thread:node_created', data));
+    this.socket.on('thread:node_updated', (data) => this.handleEvent('thread:node_updated', data));
+    this.socket.on('thread:node_deleted', (data) => this.handleEvent('thread:node_deleted', data));
+    this.socket.on('node:created', (data) => this.handleEvent('node:created', data));
+    this.socket.on('node:updated', (data) => this.handleEvent('node:updated', data));
     
     // Appreciation events
     this.socket.on('appreciation:received', (data) => this.handleEvent('appreciation:received', data));
@@ -197,10 +224,18 @@ class SyncEngine {
     // Direct Message events
     this.socket.on('new_direct_message', (data) => this.handleEvent('new_direct_message', data));
     this.socket.on('dm:typing', (data) => this.handleEvent('dm:typing', data));
+    this.socket.on('dm:reaction', (data) => this.handleEvent('dm:reaction', data));
+    this.socket.on('dm:message_deleted', (data) => this.handleEvent('dm:message_deleted', data));
     this.socket.on('dm:read', (data) => this.handleEvent('dm:read', data));
     this.socket.on('dm:delivered', (data) => this.handleEvent('dm:delivered', data));
     this.socket.on('notification:counts', (data) => this.handleEvent('notification:counts', data));
     this.socket.on('notification:new', (data) => this.handleEvent('notification:new', data));
+    this.socket.on('notification:read', (data) => this.handleEvent('notification:read', data));
+    this.socket.on('notification:readAll', (data) => this.handleEvent('notification:readAll', data));
+    this.socket.on('notification:deleted', (data) => this.handleEvent('notification:deleted', data));
+    this.socket.on('notification:clearedRead', (data) => this.handleEvent('notification:clearedRead', data));
+    this.socket.on('streak:updated', (data) => this.handleEvent('streak:updated', data));
+    this.socket.on('trophy:unlocked', (data) => this.handleEvent('trophy:unlocked', data));
     this.socket.on('user:status', (data) => this.handleEvent('user:status', data));
     this.socket.on('users:online', (data) => this.handleEvent('users:online', data));
     this.socket.on('user:blocked', (data) => this.handleEvent('user:blocked', data));
@@ -334,7 +369,8 @@ class SyncEngine {
    * Network monitoring (detect online/offline)
    */
   private setupNetworkMonitoring(): void {
-    NetInfo.addEventListener(state => {
+    if (this.networkUnsubscribe) return;
+    this.networkUnsubscribe = NetInfo.addEventListener(state => {
       const wasOnline = this.isOnline;
       this.isOnline = state.isConnected ?? false;
 
@@ -377,10 +413,20 @@ class SyncEngine {
   /**
    * Disconnect (cleanup)
    */
-  disconnect(): void {
+  disconnect(clearQueue = false): void {
     this.socket?.disconnect();
+    this.socket = null;
+    this.networkUnsubscribe?.();
+    this.networkUnsubscribe = null;
+    this.joinedRoomIds.clear();
+    this.subscribedUserStatusIds.clear();
+    this.pendingRealtimeEmits = [];
     this.eventHandlers.clear();
-    console.log('ðŸ”Œ Sync Engine disconnected');
+    if (clearQueue) {
+      this.syncQueue = [];
+      void this.saveSyncQueue();
+    }
+    console.log('âœ… Sync Engine disconnected');
   }
 
   /**
@@ -389,6 +435,16 @@ class SyncEngine {
   emit(event: string, data: any): void {
     if (this.socket?.connected) {
       this.socket.emit(event, data);
+    } else if (event === 'dm:reaction' || event === 'chat:reaction') {
+      const duplicate = this.pendingRealtimeEmits.some(
+        pending => pending.event === event
+          && pending.data?.messageId === data?.messageId
+          && pending.data?.userId === data?.userId
+          && pending.data?.emoji === data?.emoji
+      );
+      if (!duplicate) {
+        this.pendingRealtimeEmits.push({ event, data });
+      }
     }
   }
 

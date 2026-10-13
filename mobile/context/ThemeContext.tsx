@@ -39,6 +39,10 @@ export const DarkColors = {
   card: 'rgba(255,255,255,0.06)',
   separator: 'rgba(255,255,255,0.06)',
   overlay: 'rgba(0,0,0,0.6)',
+  /** Bottom-sheet surface. One value so every sheet reads as the same material. */
+  sheetBg: '#16151f',
+  sheetBorder: 'rgba(255,255,255,0.09)',
+  sheetHandle: 'rgba(255,255,255,0.18)',
   inputBg: 'rgba(255,255,255,0.05)',
   placeholder: 'rgba(255,255,255,0.3)',
   icon: 'rgba(255,255,255,0.6)',
@@ -110,6 +114,10 @@ export const LightColors = {
   card: 'rgba(0,0,0,0.04)',
   separator: 'rgba(0,0,0,0.06)',
   overlay: 'rgba(0,0,0,0.4)',
+  /** Bottom-sheet surface. One value so every sheet reads as the same material. */
+  sheetBg: '#ffffff',
+  sheetBorder: 'rgba(15,23,42,0.08)',
+  sheetHandle: 'rgba(0,0,0,0.14)',
   inputBg: 'rgba(0,0,0,0.04)',
   placeholder: 'rgba(15,23,42,0.35)',
   icon: 'rgba(15,23,42,0.5)',

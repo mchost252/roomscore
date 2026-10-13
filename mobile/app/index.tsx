@@ -1,4 +1,4 @@
-import { useEffect, useState, useCallback } from 'react';
+import { useEffect, useState } from 'react';
 import { useRouter, useSegments } from 'expo-router';
 import { View, ActivityIndicator, StyleSheet, Text } from 'react-native';
 import { useAuth } from '../context/AuthContext';
@@ -12,56 +12,57 @@ export default function Index() {
   const { user, loading: authLoading } = useAuth();
   const router = useRouter();
   const segments = useSegments();
-  const [isReady, setIsReady] = useState(false);
-  const [hasCheckedOnboarding, setHasCheckedOnboarding] = useState(false);
+  const [resolved, setResolved] = useState(false);
 
-  const checkRouting = useCallback(async () => {
-    try {
-      // Wait for auth to initialize
-      if (authLoading) return;
-
-      const hasCompletedOnboarding = await storage.getItem('hasCompletedOnboarding');
-      const currentSegment = segments[0];
-      
-      // Routing logic
-      if (!hasCompletedOnboarding) {
-        // First time user - show onboarding
-        router.replace('/(onboarding)/name-input');
-        return;
-      }
-
-      // Onboarding complete, check auth state
-      const inAuthGroup = currentSegment === '(auth)';
-      const inOnboardingGroup = currentSegment === '(onboarding)';
-      const inHomeGroup = currentSegment === '(home)';
-      
-      if (user) {
-        // User is logged in
-        if (!inHomeGroup) {
-          router.replace('/(home)');
-        }
-      } else {
-        // User is not logged in
-        if (!inAuthGroup && !inOnboardingGroup) {
-          router.replace('/(auth)/login');
-        }
-      }
-    } catch (error) {
-      console.error('Error in routing:', error);
-      // Fallback to onboarding on error
-      router.replace('/(onboarding)/name-input');
-    } finally {
-      setHasCheckedOnboarding(true);
-      setIsReady(true);
-    }
-  }, [user, authLoading]); // intentional omit segments and router to prevent loops
+  // Groups are preserved here, unlike in usePathname(). While this screen is the
+  // active route there is no group yet, so `group` is null and the decision below
+  // belongs to this screen. Once navigation has committed, a group is present and
+  // this screen is no longer the one that should be routing.
+  const group = segments[0] ?? null;
+  const navigatedAway = group !== null;
 
   useEffect(() => {
-    checkRouting();
-  }, [checkRouting]);
+    // Wait for auth to settle before deciding, and only ever decide once. The
+    // previous version returned early on `authLoading` from inside a try/finally,
+    // so the finally block still ran and marked this screen ready before the
+    // stored session had been read.
+    if (authLoading || resolved || navigatedAway) return;
+
+    let cancelled = false;
+
+    (async () => {
+      try {
+        const hasCompletedOnboarding = await storage.getItem('hasCompletedOnboarding');
+        if (cancelled) return;
+
+        console.log('[Route] entry decision', {
+          hasCompletedOnboarding,
+          hasUser: !!user,
+        });
+
+        if (!hasCompletedOnboarding) {
+          // First time user - show onboarding
+          router.replace('/(onboarding)/name-input');
+        } else if (user) {
+          router.replace('/(home)');
+        } else {
+          router.replace('/(auth)/login');
+        }
+      } catch (error) {
+        console.warn('[Route] entry decision failed:', error);
+        if (!cancelled) router.replace('/(onboarding)/name-input');
+      } finally {
+        if (!cancelled) setResolved(true);
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [authLoading, resolved, navigatedAway, user, router]);
 
   // Show loading screen while checking auth/onboarding
-  if (authLoading || !isReady || !hasCheckedOnboarding) {
+  if (authLoading || !resolved) {
     return (
       <View style={styles.container}>
         <ActivityIndicator size="large" color="#6366f1" />

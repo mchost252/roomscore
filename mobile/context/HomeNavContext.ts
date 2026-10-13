@@ -14,6 +14,8 @@ export const HomeNavContext = React.createContext<{
   aiToast: AiToastState | null;
   showAiToast: (toast: AiToastState) => void;
   hideAiToast: () => void;
+  homeReady: boolean;
+  setHomeReady: (ready: boolean) => void;
 }>({
   openAIChat: () => {},
   openAddTask: () => {},
@@ -23,4 +25,6 @@ export const HomeNavContext = React.createContext<{
   aiToast: null,
   showAiToast: () => {},
   hideAiToast: () => {},
+  homeReady: false,
+  setHomeReady: () => {},
 });

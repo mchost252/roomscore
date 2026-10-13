@@ -13,6 +13,7 @@ import { LinearGradient } from 'expo-linear-gradient';
 import { useRouter, useFocusEffect } from 'expo-router';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useTheme } from '../../context/ThemeContext';
+import { useAuth } from '../../context/AuthContext';
 import trophyService, {
   Trophy,
   TrophyRarity,
@@ -20,6 +21,7 @@ import trophyService, {
   RarityMeta,
   CategoryMeta,
 } from '../../services/trophyService';
+import { isNetworkOffline } from '../../services/api';
 
 const { width: SCREEN_WIDTH } = Dimensions.get('window');
 
@@ -114,10 +116,15 @@ function progressText(t: Trophy): string {
 export default function TrophiesScreen() {
   const router = useRouter();
   const { isDark } = useTheme();
+  const { user } = useAuth();
+  const userId = user?.id?.toString() ?? '';
+  const activeUserIdRef = useRef(userId);
+  activeUserIdRef.current = userId;
   const insets = useSafeAreaInsets();
   const [filter, setFilter] = useState<Filter>('all');
 
-  const [data, setData] = useState<TrophyResponse | null>(null);
+  const [dataState, setDataState] = useState<{ userId: string; payload: TrophyResponse } | null>(null);
+  const data = dataState?.userId === userId ? dataState.payload : null;
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -136,18 +143,42 @@ export default function TrophiesScreen() {
   );
 
   const load = useCallback(async (force = false) => {
+    if (!userId) {
+      setDataState(null);
+      setError(null);
+      setLoading(false);
+      return;
+    }
     try {
       if (force) setRefreshing(true);
-      const payload = await trophyService.fetch(force);
-      setData(payload);
+      else {
+        const snapshot = await trophyService.getCachedSnapshot(userId);
+        if (activeUserIdRef.current !== userId) return;
+        if (snapshot) {
+          setDataState({ userId, payload: snapshot });
+          setLoading(false);
+        }
+      }
+      const payload = await trophyService.fetch(userId, force);
+      if (activeUserIdRef.current !== userId) return;
+      setDataState({ userId, payload });
       setError(null);
     } catch (err: any) {
+      if (activeUserIdRef.current !== userId) return;
       setError(err?.message ?? 'Could not load trophies');
     } finally {
-      setLoading(false);
-      setRefreshing(false);
+      if (activeUserIdRef.current === userId) {
+        setLoading(false);
+        setRefreshing(false);
+      }
     }
-  }, []);
+  }, [userId]);
+
+  useEffect(() => {
+    setDataState(null);
+    setError(null);
+    setLoading(true);
+  }, [userId]);
 
   useEffect(() => {
     load(false);
@@ -229,8 +260,14 @@ export default function TrophiesScreen() {
     return (
       <View style={[styles.root, { backgroundColor: C.bg, alignItems: 'center', justifyContent: 'center', padding: 24 }]}>
         <Ionicons name="cloud-offline-outline" size={42} color={C.muted} />
-        <Text style={{ color: C.text, fontSize: 16, fontWeight: '800', marginTop: 12 }}>Could not load trophies</Text>
-        <Text style={{ color: C.muted, fontSize: 13, textAlign: 'center', marginTop: 6 }}>{error}</Text>
+        <Text style={{ color: C.text, fontSize: 16, fontWeight: '800', marginTop: 12 }}>
+          {isNetworkOffline() ? 'You’re offline' : 'Trophies are unavailable'}
+        </Text>
+        <Text style={{ color: C.muted, fontSize: 13, textAlign: 'center', marginTop: 6 }}>
+          {isNetworkOffline()
+            ? 'There’s no saved trophy snapshot on this device yet. Reconnect and try again.'
+            : 'Krios could not reach the trophy service. Your saved trophies will appear here when available.'}
+        </Text>
         <TouchableOpacity onPress={() => load(true)} style={[styles.retryBtn, { backgroundColor: C.elevated, borderColor: C.border }]}>
           <Text style={{ color: C.text, fontWeight: '800' }}>Try again</Text>
         </TouchableOpacity>
@@ -558,7 +595,7 @@ const styles = StyleSheet.create({
   sectionIcon: { width: 32, height: 32, borderRadius: 10, alignItems: 'center', justifyContent: 'center' },
   sectionTitle: { fontSize: 16, fontWeight: '900' },
   sectionSub: { fontSize: 11, fontWeight: '700', marginTop: 2 },
-  trophyGrid: { flexDirection: 'row', flexWrap: 'wrap', gap: 10 },
+  trophyGrid: { flexDirection: 'row', flexWrap: 'wrap', justifyContent: 'center', gap: 10 },
   trophyCell: { width: (SCREEN_WIDTH - 50) / 2, borderRadius: 20, borderWidth: 1, padding: 16, overflow: 'hidden' },
   trophyCellIcon: { width: 40, height: 40, borderRadius: 12, alignItems: 'center', justifyContent: 'center', marginBottom: 10 },
   trophyCellTitle: { fontSize: 14, fontWeight: '900', marginBottom: 3 },

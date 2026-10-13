@@ -1,4 +1,4 @@
-import React, { useState, useCallback, useMemo, useRef } from 'react';
+import React, { useState, useCallback, useMemo, useRef, useEffect } from 'react';
 import {
   View, Text, TextInput, TouchableOpacity, Image, ScrollView,
   StyleSheet, RefreshControl, Dimensions, Platform, StatusBar,
@@ -14,7 +14,7 @@ import { useRouter, useFocusEffect } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import { LinearGradient } from 'expo-linear-gradient';
 import { BlurView } from 'expo-blur';
-import * as Haptics from 'expo-haptics';
+import * as Haptics from '../../utils/haptics';
 
 import { useTheme } from '../../context/ThemeContext';
 import { useAuth } from '../../context/AuthContext';
@@ -24,6 +24,8 @@ import { RoomCard } from '../../components/rooms/RoomCard';
 import { CreateRoomModal } from '../../components/rooms/CreateRoomModal';
 import ConfirmationModal from '../../components/ConfirmationModal';
 import api from '../../services/api';
+import { RoomService } from '../../services/roomService';
+import roomActivityService from '../../services/roomActivityService';
 
 const { width: W, height: H } = Dimensions.get('window');
 
@@ -60,15 +62,32 @@ export default function RoomsScreen() {
   const manager = useRoomsManager();
   const [activeFilter, setActiveFilter] = useState<FilterKey>('all');
   const [quickMenuOpen, setQuickMenuOpen] = useState(false);
+  const [unreadRoomIds, setUnreadRoomIds] = useState<Set<string>>(new Set());
 
   const menuAnim = useRef(new RNAnimated.Value(0)).current;
 
+  useEffect(() => roomActivityService.subscribe(setUnreadRoomIds), []);
+
+  // Registered with the parent tab bar, so this must have a stable identity and
+  // must never read a captured `quickMenuOpen`. The previous version closed over
+  // that state, so the identity changed on every open/close, the focus effect
+  // tore down and re-registered itself, and a tap landing in that gap hit a
+  // missing callback — the menu ignored the first press.
+  const quickMenuOpenRef = useRef(quickMenuOpen);
+  quickMenuOpenRef.current = quickMenuOpen;
+
   const toggleQuickMenu = useCallback(() => {
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
-    const toValue = quickMenuOpen ? 0 : 1;
-    setQuickMenuOpen(!quickMenuOpen);
-    RNAnimated.spring(menuAnim, { toValue, tension: 65, friction: 8, useNativeDriver: true }).start();
-  }, [quickMenuOpen, menuAnim]);
+    const wasOpen = quickMenuOpenRef.current;
+    quickMenuOpenRef.current = !wasOpen;
+    setQuickMenuOpen(!wasOpen);
+    RNAnimated.spring(menuAnim, {
+      toValue: wasOpen ? 0 : 1,
+      tension: 65,
+      friction: 8,
+      useNativeDriver: true,
+    }).start();
+  }, [menuAnim]);
 
   const closeQuickMenu = useCallback(() => {
     setQuickMenuOpen(false);
@@ -92,6 +111,7 @@ export default function RoomsScreen() {
   const [longPressRoom, setLongPressRoom] = useState<any>(null);
   const [showLeaveConfirm, setShowLeaveConfirm] = useState(false);
   const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
+  const openingRoomRef = useRef<string | null>(null);
 
   // ── Physics Dimensions ──
   const MIN_HEADER_HEIGHT = insets.top + 60;
@@ -180,16 +200,21 @@ export default function RoomsScreen() {
   ];
 
   const handleRoomPress = useCallback((room: any, type: 'my' | 'public' = 'my') => {
+    if (openingRoomRef.current === room.id) return;
+    openingRoomRef.current = room.id;
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
     if (type === 'public') {
-      manager.handleJoinPublicRoom(room);
+      manager.handleJoinPublicRoom(room).finally(() => { openingRoomRef.current = null; });
       return;
     }
     if (room.userRole === 'pending') {
+      openingRoomRef.current = null;
       manager.setSuccess("Your request is waiting for the room owner's approval.");
       return;
     }
+    roomActivityService.clear(String(room.id || (room as any)._id));
     router.push({ pathname: '/(home)/room-detail', params: { roomId: room.id } });
+    setTimeout(() => { openingRoomRef.current = null; }, 800);
   }, [manager, router]);
 
   const handleRoomLongPress = useCallback((room: any) => {
@@ -203,12 +228,18 @@ export default function RoomsScreen() {
   const handleLeaveRoom = async () => {
     if (!longPressRoom) return;
     try {
-      await api.post(`/rooms/${longPressRoom.id}/leave`);
+      await RoomService.leaveRoom(longPressRoom.id);
       manager.markRoomLeft(longPressRoom);
       manager.setSuccess('Left room successfully');
       manager.refresh();
-    } catch (err: any) { manager.setError(err.response?.data?.message || 'Failed to leave room'); } 
-    finally { setShowLeaveConfirm(false); setLongPressRoom(null); }
+    } catch (err: any) {
+      // Owners cannot leave their own room, so say which case this is.
+      const code = err.response?.status;
+      manager.setError(
+        err.response?.data?.message ||
+          (code === 404 ? 'You are not a member of this room' : 'Failed to leave room'),
+      );
+    } finally { setShowLeaveConfirm(false); setLongPressRoom(null); }
   };
 
   const handleDeleteRoom = async () => {
@@ -255,6 +286,7 @@ export default function RoomsScreen() {
         {data.map((item, index) => (
           <RoomCard
             key={item.id} room={item} isDark={isDark} user={user} isMember={type === 'my'}
+            activityVersion={unreadRoomIds.has(String(item.id || item._id)) ? 1 : undefined}
             index={index} onPress={(room) => handleRoomPress(room, type)} onLongPress={handleRoomLongPress} onJoin={manager.handleJoinPublicRoom}
           />
         ))}
@@ -363,6 +395,7 @@ export default function RoomsScreen() {
         renderItem={({ item, index }: { item: any, index: number }) => (
           <RoomCard
             room={item} isDark={isDark} user={user} 
+            activityVersion={unreadRoomIds.has(String(item.id || item._id)) ? 1 : undefined}
             isMember={manager.activeTab === 'my-rooms'}
             index={index} 
             onPress={(room) => {

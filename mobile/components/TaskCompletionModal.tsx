@@ -1,15 +1,16 @@
 /**
  * TaskCompletionModal — Confirm & complete a task
  *
- * Design language: matches MissionBriefModal (bottom sheet, spring entrance,
+ * Design language: matches MissionBriefModal (bottom sheet, slide entrance,
  * solid opaque card, icon header, hairline footer with glowing CTA).
  */
 import React from 'react';
-import { View, Text, StyleSheet, Modal, TouchableOpacity, Platform } from 'react-native';
+import { View, Text, StyleSheet, Modal, TouchableOpacity } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
-import * as Haptics from 'expo-haptics';
+import * as Haptics from '../utils/haptics';
 import Animated, { FadeIn, FadeOut, SlideInDown, SlideOutDown } from 'react-native-reanimated';
 import { useTheme } from '../context/ThemeContext';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import type { Task } from '../types/room';
 
 interface TaskCompletionModalProps {
@@ -26,6 +27,7 @@ export function TaskCompletionModal({
   onComplete,
 }: TaskCompletionModalProps) {
   const { colors, isDark } = useTheme();
+  const insets = useSafeAreaInsets();
 
   if (!task) return null;
 
@@ -42,14 +44,14 @@ export function TaskCompletionModal({
   };
 
   return (
-    <Modal visible={visible} transparent animationType="fade" onRequestClose={onClose}>
-      <Animated.View style={[styles.scrim, { backgroundColor: colors.overlay }]} entering={FadeIn} exiting={FadeOut}>
+    <Modal visible={visible} transparent animationType="none" onRequestClose={onClose}>
+      <Animated.View style={[styles.scrim, { backgroundColor: colors.overlay }]} entering={FadeIn.duration(200)} exiting={FadeOut.duration(150)}>
         <TouchableOpacity style={StyleSheet.absoluteFillObject} activeOpacity={1} onPress={onClose} />
 
         <Animated.View
-          style={[styles.sheet, { backgroundColor: sheetBg }]}
-          entering={SlideInDown.duration(250)}
-          exiting={SlideOutDown}
+          style={[styles.sheet, { backgroundColor: sheetBg, paddingBottom: Math.max(insets.bottom, 24) }]}
+          entering={SlideInDown.duration(220)}
+          exiting={SlideOutDown.duration(180)}
         >
           {/* Header */}
           <View style={styles.header}>
@@ -106,7 +108,6 @@ const styles = StyleSheet.create({
   sheet: {
     borderTopLeftRadius: 24,
     borderTopRightRadius: 24,
-    paddingBottom: Platform.OS === 'ios' ? 34 : 24,
     shadowColor: '#000',
     shadowOffset: { width: 0, height: -4 },
     shadowOpacity: 0.15,

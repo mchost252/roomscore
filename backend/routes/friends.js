@@ -7,6 +7,9 @@ const PushNotificationService = require('../services/pushNotificationService');
 const logger = require('../utils/logger');
 const { isBlocked, blockedResponse } = require('../utils/blocking');
 
+const containsUserId = (deletedFor, userId) =>
+  Boolean(deletedFor?.split(',').some(id => id.trim() === userId));
+
 // @route   POST /api/friends/request
 // @desc    Send friend request
 // @access  Private
@@ -97,28 +100,25 @@ router.post('/request', protect, async (req, res, next) => {
       type: 'friend_request',
       title: 'New Friend Request',
       message: `${req.user.username} sent you a friend request`,
+      entityId: friendRequest.id,
       data: {
-          message: requestMessage || null, requesterId }
+        message: requestMessage || null,
+        requesterId,
+        friendId: requesterId,
+        requestId: friendRequest.id,
+      }
     });
 
     // Send push notification
     PushNotificationService.notifyFriendRequest(
       recipientId,
-      req.user.username
-    ).catch(err => logger.error('Push notification error for friend request:', err));
+      req.user.username,
+      requesterId
+    ).catch(() => logger.error('Push notification failed for friend request'));
 
     // Emit socket event for real-time notification
     const io = req.app.get('io');
     if (io) {
-      // Emit to recipient
-      io.to(`user:${recipientId}`).emit('notification', {
-        type: 'friend_request',
-        title: 'New Friend Request',
-        message: `${req.user.username} sent you a friend request`,
-        requesterId,
-        requestId: friendRequest.id
-      });
-      
       io.to(`user:${recipientId}`).emit('friend:request', {
         request: { ...friendRequest, _id: friendRequest.id },
         requester: {
@@ -176,14 +176,20 @@ router.put('/accept/:requestId', protect, async (req, res, next) => {
       recipientId: friendRequest.fromUserId,
       type: 'friend_request_accepted',
       title: 'Friend Request Accepted',
-      message: `${req.user.username} accepted your friend request`
+      message: `${req.user.username} accepted your friend request`,
+      entityId: updated.id,
+      data: {
+        friendId: req.user.id,
+        senderId: req.user.id,
+      }
     });
 
     // Send push notification
     PushNotificationService.notifyFriendAccepted(
       friendRequest.fromUserId,
-      req.user.username
-    ).catch(err => logger.error('Push notification error for friend acceptance:', err));
+      req.user.username,
+      req.user.id
+    ).catch(() => logger.error('Push notification failed for friend acceptance'));
 
     // Emit socket event (to BOTH users so UI updates instantly without navigation)
     const io = req.app.get('io');
@@ -297,9 +303,8 @@ router.delete('/:friendId', protect, async (req, res, next) => {
 
     for (const msg of messages) {
       const deletedForStr = msg.deletedFor || '';
-      if (!deletedForStr.includes(userId)) {
-        const otherUserId = friendId;
-        const bothDeleted = deletedForStr.includes(otherUserId);
+      if (!containsUserId(deletedForStr, userId)) {
+        const bothDeleted = containsUserId(deletedForStr, friendId);
         
         if (bothDeleted) {
           // Both users deleted, permanently remove
@@ -322,6 +327,11 @@ router.delete('/:friendId', protect, async (req, res, next) => {
       io.to(`user:${userId}`).emit('friend:removed', { friendId, removedBy: userId });
       // Tell the receiver they were removed (they keep history)
       io.to(`user:${friendId}`).emit('friend:removed', { friendId: userId, removedBy: userId });
+      // Prune DM presence subscriptions so stale subscriptions do not persist
+      // after an explicit unfriend action. Best-effort and non-blocking.
+      if (typeof io.pruneDmSubscriptionsBetween === 'function') {
+        try { io.pruneDmSubscriptionsBetween(userId, friendId); } catch (e) { /* best-effort */ }
+      }
     }
 
     res.json({ success: true, message: 'Friend removed' });
@@ -371,7 +381,7 @@ router.get('/status/:friendId', protect, async (req, res) => {
 
     return res.json({ success: true, isOnline });
   } catch (err) {
-    logger.error('Friend status error:', err.message);
+    logger.error('Friend status lookup failed');
     return res.status(500).json({ success: false, message: 'Failed to get friend status' });
   }
 });
@@ -393,8 +403,8 @@ router.get('/', protect, async (req, res, next) => {
         ]
       },
       include: {
-        fromUser: { select: { id: true, username: true, avatar: true, bio: true, streak: true, longestStreak: true, totalTasksCompleted: true } },
-        toUser: { select: { id: true, username: true, avatar: true, bio: true, streak: true, longestStreak: true, totalTasksCompleted: true } }
+        fromUser: { select: { id: true, username: true, avatar: true, coverImage: true, bio: true, streak: true, longestStreak: true, totalTasksCompleted: true } },
+        toUser: { select: { id: true, username: true, avatar: true, coverImage: true, bio: true, streak: true, longestStreak: true, totalTasksCompleted: true } }
       }
     });
 
@@ -425,6 +435,7 @@ router.get('/', protect, async (req, res, next) => {
         _id: friend.id,
         username: friend.username,
         avatar: friend.avatar || null,
+        coverImage: friend.coverImage || null,
         bio: friend.bio || null,
         currentStreak: friend.streak || 0,
         longestStreak: friend.longestStreak || 0,

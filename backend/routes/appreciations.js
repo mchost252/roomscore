@@ -34,7 +34,7 @@ router.post('/:roomId', protect, isRoomMember, async (req, res) => {
     }
     
     // Check if recipient is a room member
-    const isMember = req.room.members.some(m => m.userId === toUserId);
+    const isMember = req.room.members.some(m => m.userId === toUserId && m.status === 'active');
     
     if (!isMember) {
       return res.status(400).json({
@@ -134,13 +134,14 @@ router.post('/:roomId', protect, isRoomMember, async (req, res) => {
         title: '✨ New appreciation',
         message: `${req.user.username} sent you ${type === 'star' ? 'a ⭐ star' : type === 'fire' ? 'a 🔥 fire' : 'a 🛡️ shield'} in the room.`,
         roomId,
-        data: { roomId, fromUserId: req.user.id, type }
+        entityId: appreciation.id,
+        data: { roomId, senderId: req.user.id, senderUsername: req.user.username, type }
       });
     } catch (notifyErr) {
       logger.warn('Failed to create appreciation notification:', notifyErr.message);
     }
 
-    logger.info(`Appreciation (${type}) given in room ${roomId} from ${req.user.id} to ${toUserId}`);
+    logger.info('Room appreciation recorded');
     
     res.json({
       success: true,
@@ -152,7 +153,7 @@ router.post('/:roomId', protect, isRoomMember, async (req, res) => {
     });
     
   } catch (error) {
-    logger.error('Error giving appreciation:', error);
+    logger.error('Error giving appreciation');
     res.status(500).json({
       success: false,
       message: 'Failed to give appreciation'
@@ -197,7 +198,7 @@ router.get('/:roomId/user/:userId', protect, isRoomMember, async (req, res) => {
     });
     
   } catch (error) {
-    logger.error('Error getting appreciation stats:', error);
+    logger.error('Error getting appreciation stats');
     res.status(500).json({
       success: false,
       message: 'Failed to get appreciation stats'
@@ -234,7 +235,7 @@ router.get('/:roomId/sent', protect, isRoomMember, async (req, res) => {
       sent: sent.map(a => ({ ...a, _id: a.id }))
     });
   } catch (error) {
-    logger.error('Error getting sent appreciations:', error);
+    logger.error('Error getting sent appreciations');
     res.status(500).json({
       success: false,
       message: 'Failed to get sent appreciations'
@@ -270,7 +271,7 @@ router.get('/:roomId/remaining', protect, isRoomMember, async (req, res) => {
     });
     
   } catch (error) {
-    logger.error('Error getting remaining appreciations:', error);
+    logger.error('Error getting remaining appreciations');
     res.status(500).json({
       success: false,
       message: 'Failed to get remaining appreciations'

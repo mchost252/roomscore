@@ -1,7 +1,6 @@
 import React, { memo } from 'react';
 import { View, Text, StyleSheet, TouchableOpacity } from 'react-native';
-import Animated, { FadeIn, FadeOut, SlideInDown } from 'react-native-reanimated';
-import { Ionicons } from '@expo/vector-icons';
+import Animated, { FadeIn, FadeOut } from 'react-native-reanimated';
 import { useTheme } from '../../context/ThemeContext';
 
 const QUICK_REACTIONS = ['❤️', '😂', '😮', '😢', '😡', '👍'];
@@ -20,8 +19,8 @@ function ReactionPicker({ onSelect, onMore, visible, selected }: ReactionPickerP
 
   return (
     <Animated.View
-      entering={FadeIn.duration(30)}
-      exiting={FadeOut.duration(30)}
+      entering={FadeIn.duration(100)}
+      exiting={FadeOut.duration(90)}
       style={[
         styles.container,
         {
@@ -31,7 +30,7 @@ function ReactionPicker({ onSelect, onMore, visible, selected }: ReactionPickerP
       ]}
     >
       {QUICK_REACTIONS.map((emoji) => (
-        <Animated.View key={emoji} entering={FadeIn.duration(30)}>
+        <Animated.View key={emoji}>
           <TouchableOpacity
             onPress={() => onSelect(emoji)}
             activeOpacity={0.7}
@@ -44,21 +43,6 @@ function ReactionPicker({ onSelect, onMore, visible, selected }: ReactionPickerP
           </TouchableOpacity>
         </Animated.View>
       ))}
-      {onMore && (
-        <Animated.View entering={FadeIn.duration(30)}>
-          <TouchableOpacity
-            onPress={onMore}
-            activeOpacity={0.7}
-            style={styles.moreBtn}
-          >
-            <Ionicons
-              name="add-circle-outline"
-              size={22}
-              color={isDark ? 'rgba(255,255,255,0.5)' : 'rgba(0,0,0,0.4)'}
-            />
-          </TouchableOpacity>
-        </Animated.View>
-      )}
     </Animated.View>
   );
 }

@@ -27,17 +27,8 @@ const UserProfileDialog = ({ open, onClose, userId }) => {
   const loadUserProfile = async () => {
     try {
       setLoading(true);
-      // Fetch user profile
-      // Prefer friends list (includes streak/points), fallback to lightweight avatar endpoint
-      const res = await api.get('/friends');
-      const friend = (res.data.friends || []).find(f => f._id === userId || f.id === userId);
-      if (friend) {
-        setUser(friend);
-        return;
-      }
-      // Fallback: try avatar endpoint so at least profile pic shows
-      const avatarRes = await api.get(`/auth/avatar/${userId}`);
-      setUser({ _id: userId, username: 'User', avatar: avatarRes.data.avatar || null });
+      const res = await api.get(`/friends/${userId}/profile`);
+      setUser(res.data.profile);
     } catch (err) {
       console.error('Error loading user profile:', err);
     } finally {
@@ -81,11 +72,23 @@ const UserProfileDialog = ({ open, onClose, userId }) => {
           </Box>
         ) : user ? (
           <Box>
-            {/* Avatar and Username */}
-            <Box sx={{ display: 'flex', flexDirection: 'column', alignItems: 'center', mb: 3 }}>
+            {/* Cover, avatar, and username */}
+            <Box sx={{ mb: 3 }}>
+              <Box
+                sx={{
+                  height: 130,
+                  borderRadius: 2,
+                  backgroundColor: 'action.hover',
+                  backgroundImage: user.coverImage ? `url(${user.coverImage})` : 'none',
+                  backgroundSize: 'cover',
+                  backgroundPosition: 'center',
+                  mb: -6,
+                }}
+              />
+              <Box sx={{ display: 'flex', flexDirection: 'column', alignItems: 'center' }}>
               <Avatar
                 src={user.avatar}
-                sx={{ width: 100, height: 100, mb: 2 }}
+                sx={{ width: 100, height: 100, mb: 2, border: 4, borderColor: 'background.paper' }}
               >
                 {user.username?.[0]?.toUpperCase()}
               </Avatar>
@@ -97,6 +100,7 @@ const UserProfileDialog = ({ open, onClose, userId }) => {
                   {user.bio}
                 </Typography>
               )}
+              </Box>
             </Box>
 
             <Divider sx={{ my: 2 }} />

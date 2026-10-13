@@ -21,6 +21,7 @@ interface CircularProgressProps {
   remainingPercent?: number; // e.g. 83 → "83% remaining"
   subtitle?: string;       // e.g. "Until 7:15 PM"
   label?: string;          // e.g. "FOCUSING"
+  mini?: boolean;          // Hides labels, scales down time font
 }
 
 export default function CircularProgress({
@@ -32,6 +33,7 @@ export default function CircularProgress({
   remainingPercent,
   subtitle,
   label,
+  mini = false,
 }: CircularProgressProps) {
   const { isDark, colors } = useTheme();
   const radius = (size - strokeWidth) / 2;
@@ -131,22 +133,22 @@ export default function CircularProgress({
       </Svg>
 
       <View style={styles.center}>
-        {label && (
+        {label && !mini && (
           <Text style={styles.label}>{label}</Text>
         )}
-        <Text style={styles.time}>{timeDisplay}</Text>
-        {elapsedMinutes != null && (
+        <Text style={[styles.time, mini && { fontSize: size * 0.28, letterSpacing: 0, textShadowRadius: 2 }]}>{timeDisplay}</Text>
+        {elapsedMinutes != null && !mini && (
           <Text style={styles.focusedLine}>
             Focused for <Text style={styles.focusedNum}>{elapsedMinutes}</Text> minutes
           </Text>
         )}
-        {subtitle && (
+        {subtitle && !mini && (
           <View style={styles.subtitlePill}>
             <Ionicons name="time-outline" size={12} color="#c4b5fd" />
             <Text style={styles.subtitle}>{subtitle}</Text>
           </View>
         )}
-        {remainingPercent != null && (
+        {remainingPercent != null && !mini && (
           <Text style={styles.remainingLine}>
             <Text style={styles.remainingNum}>{remainingPercent}%</Text> remaining
           </Text>

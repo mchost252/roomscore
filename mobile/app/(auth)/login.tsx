@@ -16,6 +16,16 @@ import {
 import { useRouter } from 'expo-router';
 import { LinearGradient } from 'expo-linear-gradient';
 import { useAuth } from '../../context/AuthContext';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import BrandPanel from '../../components/brand/BrandPanel';
+import KriosWordmark from '../../components/brand/KriosWordmark';
+import {
+  Field,
+  PrimaryButton,
+  CheckPill,
+  FootLink,
+  entryStyles,
+} from '../../components/brand/EntryForm';
 import { Ionicons } from '@expo/vector-icons';
 import { validateInput, loginSchema } from '../../utils/validation';
 import { authHaptics } from '../../utils/haptics';
@@ -24,10 +34,13 @@ import theme from '../../src/constants/theme';
 const { width: screenWidth } = Dimensions.get('window');
 
 export default function LoginScreen() {
+  const insets = useSafeAreaInsets();
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
-  const [rememberMe, setRememberMe] = useState(false);
+  // Defaults to on: sessions were always persisted before this flag existed,
+  // so flipping the default would log out every existing user on next launch.
+  const [rememberMe, setRememberMe] = useState(true);
   const [loading, setLoading] = useState(false);
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [isSuccess, setIsSuccess] = useState(false);
@@ -142,7 +155,7 @@ export default function LoginScreen() {
     authHaptics.buttonPress();
 
     try {
-      const result = await login(email.trim(), password);
+      const result = await login(email.trim(), password, rememberMe);
       if (result.success) {
         triggerSuccess();
         setTimeout(() => {
@@ -162,18 +175,6 @@ export default function LoginScreen() {
     }
   };
 
-  const getInputStyle = (field: string, isFocused: boolean) => {
-    const borderColor = isFocused 
-      ? theme.colors.primary 
-      : (errors[field] ? theme.colors.error : theme.colors.border);
-    
-    return {
-      ...styles.inputWrapper,
-      borderColor,
-      backgroundColor: errors[field] ? 'rgba(239, 68, 68, 0.05)' : theme.colors.surface,
-    };
-  };
-
   // Keyboard dismiss on mount
   useEffect(() => {
     const showListener = Keyboard.addListener('keyboardDidShow', () => {});
@@ -186,17 +187,6 @@ export default function LoginScreen() {
 
   return (
     <View style={styles.container}>
-        {/* Background */}
-        <LinearGradient 
-          colors={theme.gradients.background} 
-          style={StyleSheet.absoluteFill} 
-        />
-        
-        {/* Glow */}
-        <View style={styles.glowContainer}>
-          <View style={styles.glow} />
-        </View>
-
         {/* Success Overlay */}
         {isSuccess && (
           <Animated.View 
@@ -226,31 +216,51 @@ export default function LoginScreen() {
           </Animated.View>
         )}
 
-        <KeyboardAvoidingView 
-          behavior={Platform.OS === 'ios' ? 'padding' : 'height'} 
+        {/* Brand panel: near-black with a restrained violet wash, joined to the form
+          below by a curve. It sits in normal flow so it occupies the upper third
+          and pushes the form beneath it; absolutely positioning it let the form
+          overlap the wordmark. */}
+      <BrandPanel heightRatio={0.4}>
+        <View style={styles.brandInner}>
+          <KriosWordmark size={186} />
+        </View>
+      </BrandPanel>
+
+      {/* KeyboardAvoidingView alone only shifts the container; on a short screen the
+          form is still taller than the remaining space, so the focused field can
+          sit under the keyboard. Pairing it with a scroll view means the user can
+          always reach the field they are typing into.
+          `padding` is used on Android too: `height` fights the flex layout here
+          and left the bottom of the form clipped. */}
+      <KeyboardAvoidingView
+          behavior="padding"
           style={styles.keyboardView}
+          keyboardVerticalOffset={0}
         >
-          <Animated.View style={[
+          {/* Scrollable so the focused field can always be brought above the keyboard on
+            short screens. `handled` keeps the keyboard alive when a field is
+            tapped rather than dismissed. */}
+          <Animated.ScrollView
+            style={styles.scroll}
+            contentContainerStyle={[
+              styles.scrollContent,
+              // Inline because StyleSheet is built at module load, outside React,
+              // where insets do not exist. Clears the system navigation bar.
+              { paddingBottom: insets.bottom + 24 },
+            ]}
+            keyboardShouldPersistTaps="handled"
+            showsVerticalScrollIndicator={false}
+            keyboardDismissMode="on-drag"
+            bounces={false}
+          >
+            <Animated.View style={[
             styles.content,
-            { 
-              opacity: fadeAnim, 
-              transform: [{ translateY: slideAnim }, { translateX: shakeAnim }] 
+            {
+              opacity: fadeAnim,
+              transform: [{ translateY: slideAnim }, { translateX: shakeAnim }],
             }
           ]}>
-            {/* Logo */}
-            <Animated.View style={[styles.logoSection, { transform: [{ scale: logoScale }] }]}>
-              <View style={styles.logoWrapper}>
-                <View style={styles.logoGlow} />
-                <Image 
-                  source={require('../../assets/krios-logo.png')} 
-                  style={styles.logo} 
-                  resizeMode="contain"
-                  accessibilityLabel="Krios Logo"
-                />
-              </View>
-            </Animated.View>
-
-            {/* Header */}
+            {/* Header copy sits just under the curve, in the working surface. */}
             <View style={styles.header}>
               <Text style={styles.title}>Welcome back</Text>
               <Text style={styles.subtitle}>Sign in to continue</Text>
@@ -264,148 +274,89 @@ export default function LoginScreen() {
               </View>
             ) : null}
 
-            {/* Form */}
+            {/* Form. Fields, button and footer all come from the shared entry primitives so
+                login, signup and onboarding stay visually identical. */}
             <View style={styles.form}>
-              {/* Email */}
-              <View style={getInputStyle('email', emailFocused)}>
-                <View style={styles.inputIcon}>
-                  <Ionicons name="mail-outline" size={18} color={theme.colors.textMuted} />
-                </View>
-                <TextInput
-                  style={styles.input}
-                  placeholder="Email"
-                  placeholderTextColor={theme.colors.textHint}
-                  value={email}
-                  onChangeText={(text) => {
-                    setEmail(text);
-                    if (errors.email) setErrors(prev => ({ ...prev, email: '' }));
-                  }}
-                  autoCapitalize="none"
-                  keyboardType="email-address"
-                  returnKeyType="next"
-                  onSubmitEditing={() => passwordInputRef.current?.focus()}
-                  onFocus={() => {
-                    setEmailFocused(true);
-                    authHaptics.inputFocus();
-                  }}
-                  onBlur={() => setEmailFocused(false)}
-                  accessibilityLabel="Email input"
-                  accessibilityHint="Enter your email address"
-                />
-                {email ? (
+              <Field
+                value={email}
+                onChangeText={(text) => {
+                  setEmail(text);
+                  if (errors.email) setErrors(prev => ({ ...prev, email: '' }));
+                }}
+                placeholder="Email address"
+                icon="mail-outline"
+                keyboardType="email-address"
+                error={errors.email}
+                returnKeyType="next"
+                onSubmitEditing={() => passwordInputRef.current?.focus()}
+                rightSlot={email ? (
                   <TouchableOpacity onPress={() => setEmail('')} hitSlop={8}>
-                    <Ionicons name="close-circle" size={18} color={theme.colors.textMuted} />
+                    <Ionicons name="close-circle" size={18} color="rgba(255,255,255,0.32)" />
                   </TouchableOpacity>
-                ) : null}
-              </View>
-              {errors.email ? <Text style={styles.fieldError}>{errors.email}</Text> : null}
+                ) : undefined}
+              />
 
-              {/* Password */}
-              <View style={getInputStyle('password', passwordFocused)}>
-                <View style={styles.inputIcon}>
-                  <Ionicons name="lock-closed-outline" size={18} color={theme.colors.textMuted} />
-                </View>
-                <TextInput
-                  ref={passwordInputRef}
-                  style={styles.input}
-                  placeholder="Password"
-                  placeholderTextColor={theme.colors.textHint}
-                  value={password}
-                  onChangeText={(text) => {
-                    setPassword(text);
-                    if (errors.password) setErrors(prev => ({ ...prev, password: '' }));
-                  }}
-                  secureTextEntry={!showPassword}
-                  returnKeyType="done"
-                  onSubmitEditing={handleLogin}
-                  onFocus={() => {
-                    setPasswordFocused(true);
-                    authHaptics.inputFocus();
-                  }}
-                  onBlur={() => setPasswordFocused(false)}
-                  accessibilityLabel="Password input"
-                  accessibilityHint="Enter your password"
-                />
-                <TouchableOpacity 
-                  onPress={() => setShowPassword(!showPassword)} 
-                  hitSlop={8}
-                  accessibilityLabel={showPassword ? "Hide password" : "Show password"}
-                >
-                    <Ionicons 
-                      name={showPassword ? 'eye-outline' : 'eye-off-outline'} 
-                      size={18} 
-                      color={theme.colors.textMuted} 
+              <Field
+                ref={passwordInputRef}
+                value={password}
+                onChangeText={(text) => {
+                  setPassword(text);
+                  if (errors.password) setErrors(prev => ({ ...prev, password: '' }));
+                }}
+                placeholder="Password"
+                icon="lock-closed-outline"
+                secureTextEntry={!showPassword}
+                error={errors.password}
+                returnKeyType="done"
+                onSubmitEditing={handleLogin}
+                rightSlot={
+                  <TouchableOpacity
+                    onPress={() => setShowPassword(!showPassword)}
+                    hitSlop={8}
+                    accessibilityLabel={showPassword ? 'Hide password' : 'Show password'}
+                  >
+                    <Ionicons
+                      name={showPassword ? 'eye-outline' : 'eye-off-outline'}
+                      size={18}
+                      color="rgba(255,255,255,0.34)"
                     />
-                </TouchableOpacity>
-              </View>
-              {errors.password ? <Text style={styles.fieldError}>{errors.password}</Text> : null}
+                  </TouchableOpacity>
+                }
+              />
 
               {/* Remember Me & Forgot Row */}
               <View style={styles.rememberRow}>
-                <TouchableOpacity 
-                  style={styles.rememberMe}
-                  onPress={() => {
+                <CheckPill
+                  checked={rememberMe}
+                  onToggle={() => {
                     setRememberMe(!rememberMe);
                     authHaptics.buttonPress();
                   }}
-                  hitSlop={8}
-                >
-                  <Animated.View style={[styles.checkbox, rememberMe && styles.checkboxChecked]}>
-                    {rememberMe && (
-                      <Animated.View>
-                        <Ionicons name="checkmark" size={12} color={theme.colors.textPrimary} />
-                      </Animated.View>
-                    )}
-                  </Animated.View>
-                  <Text style={styles.rememberText}>Remember me</Text>
-                </TouchableOpacity>
-                
-                <TouchableOpacity 
-                  style={styles.forgotButton}
+                  label="Remember me"
+                />
+
+                <TouchableOpacity
                   onPress={() => router.push('/(auth)/forgot-password')}
+                  hitSlop={8}
                 >
                   <Text style={styles.forgotText}>Forgot password?</Text>
                 </TouchableOpacity>
               </View>
             
-              {/* Login Button */}
-              <Animated.View style={{ transform: [{ scale: buttonScale }] }}>
-                <TouchableOpacity
-                  onPress={handleLogin}
-                  onPressIn={handlePressIn}
-                  onPressOut={handlePressOut}
-                  disabled={loading}
-                  activeOpacity={1}
-                  style={styles.loginButton}
-                  accessibilityLabel="Sign in button"
-                  accessibilityRole="button"
-                >
-                  <LinearGradient
-                    colors={!loading ? theme.gradients.primary : ['rgba(99,102,241,0.3)', 'rgba(139,92,246,0.3)']}
-                    start={{ x: 0, y: 0 }}
-                    end={{ x: 1, y: 1 }}
-                    style={[styles.loginGradient, loading && styles.loginDisabled]}
-                  >
-                    {loading ? (
-                      <ActivityIndicator color={theme.colors.textPrimary} />
-                    ) : (
-                      <>
-                        <Text style={styles.loginText}>Sign In</Text>
-                        <Ionicons name="arrow-forward" size={18} color={theme.colors.textPrimary} />
-                      </>
-                    )}
-                  </LinearGradient>
-                </TouchableOpacity>
-              </Animated.View>
+              <PrimaryButton
+                label="Sign In"
+                onPress={handleLogin}
+                loading={loading}
+                testID="login-submit"
+              />
             </View>
 
             {/* Sign Up */}
-            <View style={styles.footer}>
-              <Text style={styles.footerText}>Don't have an account? </Text>
-              <TouchableOpacity onPress={() => router.push('/(auth)/signup')}>
-                <Text style={styles.signupLink}>Create one</Text>
-              </TouchableOpacity>
-            </View>
+            <FootLink
+              lead="Don't have an account?"
+              action="Create one"
+              onPress={() => router.push('/(auth)/signup')}
+            />
 
             {/* Back */}
             <TouchableOpacity 
@@ -415,7 +366,8 @@ export default function LoginScreen() {
               <Ionicons name="arrow-back" size={16} color={theme.colors.textMuted} />
               <Text style={styles.backText}>Back</Text>
             </TouchableOpacity>
-          </Animated.View>
+            </Animated.View>
+          </Animated.ScrollView>
         </KeyboardAvoidingView>
       </View>
   );
@@ -442,45 +394,44 @@ const styles = StyleSheet.create({
   keyboardView: {
     flex: 1,
   },
-  content: {
+content: {
+      paddingHorizontal: theme.spacing.xl,
+      paddingTop: 22,
+    },
+  scroll: {
     flex: 1,
-    paddingHorizontal: theme.spacing.xl,
-    paddingTop: 40,
   },
-  logoSection: {
-    alignItems: 'center',
-    marginBottom: 32,
-  },
-  logoWrapper: {
-    position: 'relative',
-  },
-  logoGlow: {
-    position: 'absolute',
-    width: 120,
-    height: 120,
-    borderRadius: 60,
-    backgroundColor: 'rgba(99, 102, 241, 0.2)',
-    top: -15,
-    left: -15,
-    right: -15,
-    bottom: -15,
-  },
-  logo: {
-    width: theme.dimensions.logoLarge,
-    height: theme.dimensions.logoLarge,
+  scrollContent: {
+    flexGrow: 1,
+    // Keeps the form from hugging the top when the keyboard is closed and the
+    // content is short, while still allowing it to exceed the viewport.
+    justifyContent: 'flex-start',
   },
   header: {
     alignItems: 'center',
+    // Sits just below the curve; the panel above already provides the breathing
+    // room, so no extra top margin is needed here.
     marginBottom: theme.spacing.lg,
   },
+  // Deliberately not typography.h1: at 28px+ the headline competed with the logo
+  // for attention. The reference screen keeps the headline quiet and lets the
+  // mark be the only loud element.
   title: {
-    ...theme.typography.h1,
+    fontSize: 21,
+    fontWeight: '800',
+    letterSpacing: -0.4,
     color: theme.colors.textPrimary,
   },
   subtitle: {
     ...theme.typography.body,
     color: theme.colors.textMuted,
-    marginTop: theme.spacing.xs,
+    marginTop: 5,
+  },
+  brandInner: {
+    flex: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingTop: 36,
   },
   errorContainer: {
     flexDirection: 'row',

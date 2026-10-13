@@ -10,6 +10,8 @@ import realtimeEvents from '../services/realtimeEvents';
 import { getHomeTabIndex, MORE_TAB_INDEX, MORE_ROUTE } from '../constants/homeTabs';
 import notificationService, { NotificationCounts } from '../services/notificationService';
 import syncEngine from '../services/syncEngine';
+import roomActivityService from '../services/roomActivityService';
+import RoomService from '../services/roomService';
 
 /**
  * The app's real Bottom Tab Bar (the one used on Home screen).
@@ -39,6 +41,7 @@ function BottomTabBar({
   const border = colors.border.primary;
 
   const [unreadCount, setUnreadCount] = useState(0);
+  const [roomUnreadCount, setRoomUnreadCount] = useState(0);
   const [hasHomeActivity, setHasHomeActivity] = useState(false);
   const [hasRoomActivity, setHasRoomActivity] = useState(false);
   const [notificationCounts, setNotificationCounts] = useState<NotificationCounts>(notificationService.getUnreadCounts());
@@ -64,26 +67,45 @@ function BottomTabBar({
     } catch {}
   }, []);
 
+  const refreshRoomUnread = useCallback(async () => {
+    try {
+      setRoomUnreadCount(await RoomService.getUnreadRoomCount());
+    } catch (error) {
+      console.warn('[BottomTabBar] Could not refresh room unread count:', error);
+    }
+  }, []);
+
   useEffect(() => {
     notificationService.syncUnreadBadge().then((counts) => {
       if (counts) setNotificationCounts(counts);
     });
     const unsubscribeCounts = syncEngine.on('notification:counts', (counts) => {
       setNotificationCounts(counts as NotificationCounts);
+      void refreshRoomUnread();
     });
     refreshUnread();
+    refreshRoomUnread();
     const unsub = (messageService as any).on?.('conversation:list', refreshUnread);
+    const roomMessageUnsub = syncEngine.on('chat:message', refreshRoomUnread);
+    const roomReadUnsub = syncEngine.on('chat:read', refreshRoomUnread);
     return () => {
       unsubscribeCounts();
       (messageService as any).off?.('conversation:list', refreshUnread);
       if (typeof unsub === 'function') unsub();
+      roomMessageUnsub();
+      roomReadUnsub();
     };
-  }, [refreshUnread]);
+  }, [refreshRoomUnread, refreshUnread]);
+
+  useEffect(() => {
+    const unsubscribe = roomActivityService.subscribeNavigation(setHasRoomActivity);
+    return unsubscribe;
+  }, []);
 
   useEffect(() => {
     const clearActive = () => {
       if (isHomeActive) setHasHomeActivity(false);
-      if (isRoomsActive) setHasRoomActivity(false);
+      if (isRoomsActive) roomActivityService.acknowledgeNavigation();
     };
     clearActive();
   }, [isHomeActive, isRoomsActive]);
@@ -101,9 +123,6 @@ function BottomTabBar({
     const unsubs = [
       realtimeEvents.on('tasks:changed', () => {
         if (!isHomeActiveRef.current) setHasHomeActivity(true);
-      }),
-      realtimeEvents.on('rooms:changed', () => {
-        if (!isRoomsActiveRef.current) setHasRoomActivity(true);
       }),
     ];
     return () => unsubs.forEach(unsub => unsub());
@@ -159,7 +178,7 @@ function BottomTabBar({
           {isRoomsActive && (
             <View style={[s.tabActiveDot, { backgroundColor: primary }]} />
           )}
-          {!isRoomsActive && (hasRoomActivity || notificationCounts.rooms > 0) && (
+          {!isRoomsActive && hasRoomActivity && (
             <View style={[s.notifyDot, { backgroundColor: primary }]} />
           )}
         </TouchableOpacity>
@@ -195,9 +214,13 @@ function BottomTabBar({
             {isMessagesActive && (
               <View style={[s.tabActiveDot, { backgroundColor: primary, alignSelf: 'center' }]} />
             )}
-            {Math.max(unreadCount, notificationCounts.messages) > 0 && (
+            {Math.max(unreadCount, notificationCounts.messages) + roomUnreadCount > 0 && (
               <View style={s.unreadBadge}>
-                <Text style={s.unreadText}>{Math.max(unreadCount, notificationCounts.messages) > 99 ? '99+' : Math.max(unreadCount, notificationCounts.messages)}</Text>
+                <Text style={s.unreadText}>
+                  {Math.max(unreadCount, notificationCounts.messages) + roomUnreadCount > 99
+                    ? '99+'
+                    : Math.max(unreadCount, notificationCounts.messages) + roomUnreadCount}
+                </Text>
               </View>
             )}
           </View>

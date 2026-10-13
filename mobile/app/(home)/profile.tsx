@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Alert,
   Dimensions,
@@ -33,14 +33,16 @@ import Animated, {
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import trophyService, { Trophy as ServerTrophy, RarityMeta } from '../../services/trophyService';
 
-import ConfirmationModal from '../../components/ConfirmationModal';
 import { ActivityHeatmap } from '../../components/profile/ActivityHeatmap';
 import { useAuth } from '../../context/AuthContext';
 import { HomeNavContext } from '../../context/HomeNavContext';
 import { useTheme } from '../../context/ThemeContext';
 import { imageStorageService } from '../../services/imageStorageService';
 import { uploadImage as uploadToCloudinary } from '../../services/cloudinaryService';
+import { isNetworkOffline } from '../../services/api';
 import activityService, { toHeatmapData, ActivityData } from '../../services/activityService';
+
+const EMPTY_SERVER_TROPHIES: ServerTrophy[] = [];
 
 let ImagePicker: any = null;
 if (Platform.OS !== 'web') {
@@ -247,7 +249,10 @@ function iconForServerTrophy(t: ServerTrophy): string {
 
 export default function ProfileScreen() {
   const router = useRouter();
-  const { user, logout, updateProfile } = useAuth();
+  const { user, updateProfile } = useAuth();
+  const userId = user?.id?.toString() ?? '';
+  const activeUserIdRef = useRef(userId);
+  activeUserIdRef.current = userId;
   const { isDark } = useTheme();
   const insets = useSafeAreaInsets();
 
@@ -273,7 +278,6 @@ export default function ProfileScreen() {
   const [bannerUri, setBannerUri] = useState<string | null>(null);
   const [uploadingAvatar, setUploadingAvatar] = useState(false);
   const [uploadingBanner, setUploadingBanner] = useState(false);
-  const [showLogoutConfirm, setShowLogoutConfirm] = useState(false);
   const [profileEditorVisible, setProfileEditorVisible] = useState(false);
   const { setOpenAddTask } = React.useContext(HomeNavContext);
 
@@ -306,8 +310,13 @@ export default function ProfileScreen() {
 
   // Server-driven trophy data — the catalog endpoint is the single source
   // of truth for both the count line and the earned row.
-  const [serverTrophies, setServerTrophies] = useState<ServerTrophy[]>([]);
-  const [serverTrophyTotal, setServerTrophyTotal] = useState(0);
+  const [serverTrophyData, setServerTrophyData] = useState<{
+    userId: string;
+    trophies: ServerTrophy[];
+  } | null>(null);
+  const serverTrophies = serverTrophyData?.userId === userId
+    ? serverTrophyData.trophies
+    : EMPTY_SERVER_TROPHIES;
   const serverUnlockedCount = useMemo(
     () => serverTrophies.filter((t) => t.unlocked).length,
     [serverTrophies],
@@ -323,16 +332,20 @@ export default function ProfileScreen() {
   }, []);
 
   const loadTrophies = useCallback(async () => {
+    if (!userId) {
+      setServerTrophyData(null);
+      return;
+    }
     try {
-      const payload = await trophyService.fetch();
+      const payload = await trophyService.fetch(userId);
+      if (activeUserIdRef.current !== userId) return;
       if (payload?.trophies) {
-        setServerTrophies(payload.trophies);
-        setServerTrophyTotal(payload.trophies.length);
+        setServerTrophyData({ userId, trophies: payload.trophies });
       }
     } catch {
       // Swallow — the trophies tab will show its own empty state.
     }
-  }, []);
+  }, [userId]);
 
   useFocusEffect(
     useCallback(() => {
@@ -460,6 +473,10 @@ export default function ProfileScreen() {
 
   const pickBanner = useCallback(async () => {
     try {
+      if (isNetworkOffline()) {
+        showProfileError('You are offline. Reconnect to the internet before changing your cover photo.');
+        return;
+      }
       if (Platform.OS === 'web') {
         showProfileError('Changing your banner from web is not supported yet.');
         return;
@@ -504,12 +521,6 @@ export default function ProfileScreen() {
       setUploadingBanner(false);
     }
   }, [user?.id]);
-
-  const confirmLogout = useCallback(async () => {
-    setShowLogoutConfirm(false);
-    await logout();
-    router.replace('/(auth)/login');
-  }, [logout, router]);
 
   const openProfileEditor = useCallback(() => {
     setBioDraft(displayBio);
@@ -698,7 +709,6 @@ export default function ProfileScreen() {
           </Text>
         </View>
         <AccountRow icon="settings-outline" label="Settings" value="Preferences and app controls" color="#8b5cf6" C={C} onPress={() => router.push('/(home)/settings')} />
-        <AccountRow icon="log-out-outline" label="Sign out" color="#ef4444" C={C} destructive onPress={() => setShowLogoutConfirm(true)} />
       </ExpandablePanel>
     </View>
   );
@@ -752,7 +762,7 @@ export default function ProfileScreen() {
           <View>
             <Text style={[styles.summaryEyebrow, { color: C.muted }]}>Trophy case</Text>
             <Text style={[styles.summaryTitle, { color: C.text }]}>
-              {serverUnlockedCount}/{serverTrophyTotal} unlocked
+              {serverUnlockedCount}/{serverTrophies.length} unlocked
             </Text>
           </View>
           <TouchableOpacity onPress={() => router.push('/(home)/trophies')} style={{ paddingVertical: 6, paddingHorizontal: 12 }} activeOpacity={0.7}>
@@ -764,14 +774,14 @@ export default function ProfileScreen() {
       {/* Earned row — server catalog data only */}
       <View style={{ gap: 10 }}>
         <Text style={{ fontSize: 10, fontWeight: '900', textTransform: 'uppercase', letterSpacing: 1.5, color: C.muted, marginBottom: 4 }}>Earned</Text>
-        <View style={{ flexDirection: 'row', gap: 10, flexWrap: 'wrap' }}>
+        <View style={{ flexDirection: 'row', gap: 10, flexWrap: 'wrap', justifyContent: 'center' }}>
           {earnedTrophies.map((trophy) => {
             const r = rarityMap[trophy.rarity];
             return (
               <TouchableOpacity
                 key={trophy.id}
                 onPress={() => router.push('/(home)/trophies')}
-                style={{ width: (SCREEN_WIDTH - 58) / 2, borderRadius: 16, overflow: 'hidden', borderWidth: 1, borderColor: `${r.color}33`, backgroundColor: C.elevated }}
+                style={{ width: '48%', borderRadius: 16, overflow: 'hidden', borderWidth: 1, borderColor: `${r.color}33`, backgroundColor: C.elevated }}
                 activeOpacity={0.85}
               >
                 <LinearGradient colors={[`${r.color}15`, 'transparent']} start={{ x: 0, y: 0 }} end={{ x: 1, y: 1 }} style={{ padding: 12 }}>
@@ -845,17 +855,6 @@ export default function ProfileScreen() {
           <Text style={[styles.version, { color: C.faint }]}>Krios v1.0.0</Text>
         </View>
       </AnimatedScrollView>
-
-      <ConfirmationModal
-        visible={showLogoutConfirm}
-        title="Sign Out"
-        message="Sign out of Krios on this device? Local cached app data will be cleared."
-        confirmText="Sign Out"
-        onCancel={() => setShowLogoutConfirm(false)}
-        onConfirm={confirmLogout}
-        isDark={isDark}
-        destructive
-      />
 
       <Modal
         visible={profileEditorVisible}
@@ -1409,8 +1408,4 @@ const styles = StyleSheet.create({
     fontWeight: '900',
   },
 });
-
-
-
-
 

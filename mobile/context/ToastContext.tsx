@@ -1,5 +1,5 @@
-import React, { createContext, useContext, useState, useCallback, ReactNode, useRef } from 'react';
-import { View, Text, StyleSheet, Animated, Platform } from 'react-native';
+import React, { createContext, useContext, useState, useCallback, useEffect, ReactNode, useRef } from 'react';
+import { View, Text, StyleSheet, Animated, Easing, Platform } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useTheme } from './ThemeContext';
@@ -10,6 +10,8 @@ interface ToastOptions {
   message: string;
   type?: ToastType;
   duration?: number;
+  /** Identifies the instance so a stale dismiss cannot clear a newer toast. */
+  id?: number;
 }
 
 interface ToastContextValue {
@@ -30,11 +32,11 @@ export const ToastProvider = ({ children }: { children: ReactNode }) => {
   const [toast, setToast] = useState<ToastOptions | null>(null);
   const fadeAnim = useRef(new Animated.Value(0)).current;
   const slideAnim = useRef(new Animated.Value(-50)).current;
-  const timeoutRef = useRef<NodeJS.Timeout | null>(null);
+  const toastIdRef = useRef(0);
   const insets = useSafeAreaInsets();
   const { isDark, colors } = useTheme();
 
-  const hideToast = useCallback(() => {
+  const hideToast = useCallback((expectedId?: number) => {
     Animated.parallel([
       Animated.timing(fadeAnim, {
         toValue: 0,
@@ -46,19 +48,23 @@ export const ToastProvider = ({ children }: { children: ReactNode }) => {
         duration: 250,
         useNativeDriver: true,
       }),
-    ]).start(() => setToast(null));
+    ]).start(() => {
+      // Guard against an in-flight hide clearing a toast that arrived after it.
+      if (expectedId === undefined || expectedId === toastIdRef.current) {
+        setToast(null);
+      }
+    });
   }, [fadeAnim, slideAnim]);
 
   const showToast = useCallback((options: ToastOptions | string) => {
-    if (timeoutRef.current) {
-      clearTimeout(timeoutRef.current);
-    }
-
+    const toastId = ++toastIdRef.current;
     const toastOpts = typeof options === 'string' ? { message: options } : options;
+
     setToast({
       message: toastOpts.message,
       type: toastOpts.type || 'info',
-      duration: toastOpts.duration || 3000,
+      duration: toastOpts.duration ?? 3000,
+      id: toastId,
     });
 
     slideAnim.setValue(-50);
@@ -70,18 +76,25 @@ export const ToastProvider = ({ children }: { children: ReactNode }) => {
         duration: 250,
         useNativeDriver: true,
       }),
-      Animated.spring(slideAnim, {
+      Animated.timing(slideAnim, {
         toValue: Platform.OS === 'ios' ? insets.top + 10 : 40,
-        tension: 50,
-        friction: 8,
+        duration: 220,
         useNativeDriver: true,
+        easing: Easing.out(Easing.quad),
       }),
     ]).start();
+  }, [fadeAnim, slideAnim, insets.top]);
 
-    timeoutRef.current = setTimeout(() => {
-      hideToast();
-    }, toastOpts.duration || 3000);
-  }, [fadeAnim, slideAnim, hideToast, insets.top]);
+  // Dismissal is driven by an effect keyed on the visible toast, not by a timer
+  // started inside showToast. A screen can navigate away and remount while a
+  // toast is still up, which used to strand it on screen with nothing left to
+  // clear it; keying off the rendered toast makes the timer survive that.
+  useEffect(() => {
+    if (!toast) return;
+    const toastId = toast.id;
+    const timer = setTimeout(() => hideToast(toastId), toast.duration || 3000);
+    return () => clearTimeout(timer);
+  }, [toast, hideToast]);
 
   return (
     <ToastContext.Provider value={{ showToast }}>

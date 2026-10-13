@@ -2,12 +2,32 @@ const express = require('express');
 const router = express.Router();
 const passport = require('passport');
 const bcrypt = require('bcryptjs');
+const rateLimit = require('express-rate-limit');
 const { prisma } = require('../config/database');
 const { protect } = require('../middleware/auth');
 const { validate, registerSchema, loginSchema, updateProfileSchema } = require('../middleware/validation');
 const { sendTokenResponse, verifyRefreshToken, generateToken } = require('../utils/jwt');
 const logger = require('../utils/logger');
 const cloudinaryService = require('../services/cloudinaryService');
+const { recordDailyActivity } = require('../utils/streak');
+const { updateUserLocation } = require('../services/locationService');
+
+const loginRateLimit = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: Math.max(1, Number.parseInt(process.env.AUTH_LOGIN_RATE_LIMIT_MAX, 10) || 10),
+  skipSuccessfulRequests: true,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { success: false, message: 'Too many login attempts. Please try again later.' },
+});
+
+const registrationRateLimit = rateLimit({
+  windowMs: 60 * 60 * 1000,
+  max: Math.max(1, Number.parseInt(process.env.AUTH_REGISTER_RATE_LIMIT_MAX, 10) || 5),
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { success: false, message: 'Too many registration attempts. Please try again later.' },
+});
 
 const authUserSelect = {
   id: true,
@@ -17,6 +37,9 @@ const authUserSelect = {
   avatar: true,
   bio: true,
   timezone: true,
+  city: true,
+  country: true,
+  countryCode: true,
   onboardingCompleted: true,
   streak: true,
   longestStreak: true,
@@ -34,6 +57,9 @@ const toPublicProfile = (user) => ({
   coverImage: user.coverImage || null,
   bio: user.bio,
   timezone: user.timezone,
+  city: user.city || null,
+  country: user.country || null,
+  countryCode: user.countryCode || null,
   onboardingCompleted: user.onboardingCompleted,
   streak: user.streak,
   longestStreak: user.longestStreak,
@@ -42,10 +68,22 @@ const toPublicProfile = (user) => ({
   createdAt: user.createdAt
 });
 
+function emitStreakUpdate(req, result, activityType) {
+  if (!result?.changed) return;
+  req.app.get('io')?.to(`user:${req.user.id}`).emit('streak:updated', {
+    userId: req.user.id,
+    streak: result.streak,
+    longestStreak: result.longestStreak,
+    streakChanged: true,
+    activityDate: result.activityDate,
+    activityType,
+  });
+}
+
 // @route   POST /api/auth/register
 // @desc    Register a new user
 // @access  Public
-router.post('/register', validate(registerSchema), async (req, res, next) => {
+router.post('/register', registrationRateLimit, validate(registerSchema), async (req, res, next) => {
   try {
     const { email, password, username, timezone } = req.body;
     const normalizedEmail = email.trim().toLowerCase();
@@ -82,7 +120,8 @@ router.post('/register', validate(registerSchema), async (req, res, next) => {
       }
     });
 
-    logger.info(`New user registered: ${normalizedEmail} (timezone: ${timezone || 'UTC'})`);
+     await updateUserLocation(req, user.id, prisma);
+     logger.info('New user registered');
     sendTokenResponse(user, 201, res);
   } catch (error) {
     next(error);
@@ -92,7 +131,7 @@ router.post('/register', validate(registerSchema), async (req, res, next) => {
 // @route   POST /api/auth/login
 // @desc    Login user
 // @access  Public
-router.post('/login', validate(loginSchema), async (req, res, next) => {
+router.post('/login', loginRateLimit, validate(loginSchema), async (req, res, next) => {
   try {
     const { email, password, timezone } = req.body;
     const normalizedEmail = email.trim().toLowerCase();
@@ -133,10 +172,23 @@ router.post('/login', validate(loginSchema), async (req, res, next) => {
         data: { timezone },
         select: authUserSelect
       });
-      logger.info(`User timezone updated: ${normalizedEmail} -> ${timezone}`);
+      logger.info('User timezone updated');
     }
 
-    logger.info(`User logged in: ${normalizedEmail}`);
+    const streakResult = await recordDailyActivity({
+      userId: user.id,
+      timezone: timezone || user.timezone || 'UTC',
+    });
+    if (streakResult) {
+      user = {
+        ...user,
+        streak: streakResult.streak,
+        longestStreak: streakResult.longestStreak,
+      };
+    }
+
+     await updateUserLocation(req, user.id, prisma);
+     logger.info('User logged in');
     sendTokenResponse(user, 200, res);
   } catch (error) {
     next(error);
@@ -155,9 +207,34 @@ router.get('/google',
 // @access  Public
 router.get('/google/callback',
   passport.authenticate('google', { failureRedirect: '/login' }),
-  (req, res) => {
-    // Successful authentication
-    sendTokenResponse(req.user, 200, res);
+  async (req, res, next) => {
+    try {
+      const streakResult = await recordDailyActivity({
+        userId: req.user.id,
+        timezone: req.user.timezone || 'UTC',
+      });
+      if (streakResult) {
+        req.user = {
+          ...req.user,
+          streak: streakResult.streak,
+          longestStreak: streakResult.longestStreak,
+        };
+        if (streakResult.changed) {
+          req.app.get('io')?.to(`user:${req.user.id}`).emit('streak:updated', {
+            userId: req.user.id,
+            streak: streakResult.streak,
+            longestStreak: streakResult.longestStreak,
+            streakChanged: true,
+            activityDate: streakResult.activityDate,
+            activityType: 'login',
+          });
+        }
+      }
+      await updateUserLocation(req, req.user.id, prisma);
+      sendTokenResponse(req.user, 200, res);
+    } catch (error) {
+      next(error);
+    }
   }
 );
 
@@ -209,9 +286,18 @@ router.post('/refresh', async (req, res, next) => {
 // @access  Private
 router.get('/profile', protect, async (req, res, next) => {
   try {
+    const streakResult = await recordDailyActivity({
+      userId: req.user.id,
+      timezone: req.user.timezone || 'UTC',
+    });
+    emitStreakUpdate(req, streakResult, 'app_open');
     res.json({
       success: true,
-      user: toPublicProfile(req.user)
+      user: toPublicProfile({
+        ...req.user,
+        streak: streakResult?.streak ?? req.user.streak,
+        longestStreak: streakResult?.longestStreak ?? req.user.longestStreak,
+      })
     });
   } catch (error) {
     next(error);
@@ -241,8 +327,8 @@ router.put('/profile', protect, validate(updateProfileSchema), async (req, res, 
       if (existingUser?.avatar && existingUser.avatar.startsWith('https://res.cloudinary.com')) {
         const publicId = cloudinaryService.extractPublicId(existingUser.avatar);
         if (publicId) {
-          cloudinaryService.deleteImage(publicId).catch((err) =>
-            logger.warn(`Failed to delete old avatar from Cloudinary: ${err.message}`)
+          cloudinaryService.deleteImage(publicId).catch(() =>
+            logger.warn('Failed to delete old avatar from Cloudinary')
           );
         }
       }
@@ -255,7 +341,7 @@ router.put('/profile', protect, validate(updateProfileSchema), async (req, res, 
       data: updateData,
     });
 
-    logger.info(`User profile updated: ${updatedUser.email}`);
+    logger.info('User profile updated');
     res.json({
       success: true,
       user: toPublicProfile(updatedUser),
@@ -269,7 +355,7 @@ router.put('/profile', protect, validate(updateProfileSchema), async (req, res, 
 // @desc    Logout user
 // @access  Private
 router.post('/logout', protect, (req, res) => {
-  logger.info(`User logged out: ${req.user.email}`);
+  logger.info('User logged out');
   res.json({
     success: true,
     message: 'Logged out successfully'
@@ -288,7 +374,7 @@ router.delete('/account', protect, async (req, res, next) => {
       where: { id: userId }
     });
 
-    logger.info(`User account deleted: ${userId}`);
+    logger.info('User account deleted');
     res.json({ success: true, message: 'Account deleted' });
   } catch (error) {
     next(error);

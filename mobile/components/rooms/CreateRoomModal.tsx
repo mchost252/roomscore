@@ -5,7 +5,7 @@ import {
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { LinearGradient } from 'expo-linear-gradient';
-import * as Haptics from 'expo-haptics';
+import * as Haptics from '../../utils/haptics';
 import * as ImagePicker from 'expo-image-picker';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import Animated, { FadeInDown } from 'react-native-reanimated';
@@ -64,18 +64,27 @@ export const CreateRoomModal: React.FC<CreateRoomModalProps> = ({ visible, onClo
   const [uploadingRoomDp, setUploadingRoomDp] = useState(false);
 
   const BACKDROP_PRESETS = [
-    { id: null, label: 'Default', colors: ['#1a1a2e', '#16213e'] },
-    { id: 'nebula', label: 'Nebula', colors: ['#667eea', '#764ba2'] },
-    { id: 'ocean', label: 'Ocean', colors: ['#0f2027', '#2c5364'] },
-    { id: 'sunset', label: 'Sunset', colors: ['#fa709a', '#fee140'] },
-    { id: 'forest', label: 'Forest', colors: ['#134e5e', '#71b280'] },
-    { id: 'ember', label: 'Ember', colors: ['#f12711', '#f5af19'] },
+    { id: null, label: 'Default', image: null },
+    { id: 'nebula', label: 'Nebula', image: 'https://images.unsplash.com/photo-1462331940025-496dfbfc7564?w=200&q=80' },
+    { id: 'ocean', label: 'Ocean', image: 'https://images.unsplash.com/photo-1498092651296-641e88c3b057?w=200&q=80' },
+    { id: 'sunset', label: 'Sunset', image: 'https://images.unsplash.com/photo-1554629947-334ff61d85dc?w=200&q=80' },
+    { id: 'forest', label: 'Forest', image: 'https://images.unsplash.com/photo-1448375240586-882707db888b?w=200&q=80' },
+    { id: 'ember', label: 'Ember', image: 'https://images.unsplash.com/photo-1504198458649-3128b932f49e?w=200&q=80' },
   ];
+
+  // The backend rejects task points outside 1-10. The old Deep Work preset sat
+  // at 15, so tapping that built-in preset made room creation fail every time.
+  const MAX_TASK_POINTS = 10;
+  const MIN_TASK_POINTS = 1;
+  const MAX_ROOM_MEMBERS = 100;
+  const MIN_ROOM_MEMBERS = 2;
+  const clampPoints = (value: number) =>
+    Math.min(MAX_TASK_POINTS, Math.max(MIN_TASK_POINTS, Math.round(value) || MIN_TASK_POINTS));
 
   const PRESETS = [
     { title: 'Morning Standup', type: 'daily', points: 5, icon: 'sunny-outline', color: '#fbbf24' },
     { title: 'Log Workout', type: 'daily', points: 10, icon: 'barbell-outline', color: '#06b6d4' },
-    { title: 'Deep Work (2h)', type: 'daily', points: 15, icon: 'headset-outline', color: '#8b5cf6' },
+    { title: 'Deep Work (2h)', type: 'daily', points: 10, icon: 'headset-outline', color: '#8b5cf6' },
   ] as const;
 
   const handleAddPreset = (preset: typeof PRESETS[number]) => {
@@ -84,7 +93,7 @@ export const CreateRoomModal: React.FC<CreateRoomModalProps> = ({ visible, onClo
       title: preset.title,
       type: preset.type,
       daysOfWeek: [],
-      points: preset.points,
+      points: clampPoints(preset.points),
       hasThread: false,
     };
     setRoomTasks([newTask, ...roomTasks]);
@@ -101,7 +110,7 @@ export const CreateRoomModal: React.FC<CreateRoomModalProps> = ({ visible, onClo
       type: taskType,
       daysOfWeek: taskType === 'custom' ? taskDays : [],
       dueDate: taskType === 'one-time' ? taskDueDate : undefined,
-      points: parseInt(taskPoints) || 5,
+      points: clampPoints(parseInt(taskPoints, 10)),
       hasThread: taskHasThread,
     };
     setRoomTasks([newTask, ...roomTasks]);
@@ -171,7 +180,7 @@ export const CreateRoomModal: React.FC<CreateRoomModalProps> = ({ visible, onClo
         description: description.trim() || undefined,
         isPublic,
         requireApproval,
-        maxMembers: parseInt(maxMembers) || 20,
+        maxMembers: Math.min(MAX_ROOM_MEMBERS, Math.max(MIN_ROOM_MEMBERS, parseInt(maxMembers, 10) || 20)),
         duration,
         chatRetentionDays: retention,
         coverImage: coverImage || undefined,
@@ -190,7 +199,24 @@ export const CreateRoomModal: React.FC<CreateRoomModalProps> = ({ visible, onClo
       onSuccess(response.data.room);
       resetForm();
     } catch (err: any) {
-      setError(err.response?.data?.message || 'Failed to create room');
+      // The API returns a per-field list; showing only the generic message left
+      // users with an unexplained failure and nothing to act on.
+      const fieldErrors = err?.response?.data?.errors;
+      if (Array.isArray(fieldErrors) && fieldErrors.length > 0) {
+        const detail = fieldErrors
+          .map((e: any) => {
+            const field = String(e?.field || '').replace(/^tasks\.\d+\./, '');
+            const pretty = field
+              .replace(/([A-Z])/g, ' $1')
+              .replace(/^./, c => c.toUpperCase())
+              .trim();
+            return pretty ? `${pretty}: ${e.message}` : e.message;
+          })
+          .join('\n');
+        setError(detail);
+      } else {
+        setError(err?.response?.data?.message || 'Failed to create room');
+      }
     } finally {
       setLoading(false);
     }
@@ -367,14 +393,20 @@ export const CreateRoomModal: React.FC<CreateRoomModalProps> = ({ visible, onClo
                 {BACKDROP_PRESETS.map((preset) => (
                   <TouchableOpacity
                     key={preset.label}
+                    disabled={preset.id !== null}
                     onPress={() => { setCoverImage(preset.id); Haptics.selectionAsync(); }}
                     style={[
                       s.backdropOption,
                       coverImage === preset.id && { borderColor: primary, borderWidth: 2 },
+                      preset.id !== null && { opacity: 0.5 }
                     ]}
                   >
-                    <View style={[s.backdropPreview, { backgroundColor: preset.colors[0] }]}>
-                      <View style={[s.backdropPreviewInner, { backgroundColor: preset.colors[1] }]} />
+                    <View style={[s.backdropPreview, { backgroundColor: surf }]}>
+                      {preset.image ? (
+                        <Image source={{ uri: preset.image }} style={{ width: '100%', height: '100%' }} resizeMode="cover" />
+                      ) : (
+                        <View style={[s.backdropPreviewInner, { backgroundColor: inputBg }]} />
+                      )}
                     </View>
                     <Text style={[s.backdropLabel, { color: textSub }]}>{preset.label}</Text>
                   </TouchableOpacity>
@@ -497,7 +529,21 @@ export const CreateRoomModal: React.FC<CreateRoomModalProps> = ({ visible, onClo
                   {taskType === 'custom' && (
                     <View style={s.daysRow}>
                       {['S', 'M', 'T', 'W', 'T', 'F', 'S'].map((day, i) => (
-                        <TouchableOpacity key={i} onPress={() => toggleDay(i)} style={[s.dayBtn, taskDays.includes(i) && { backgroundColor: cyan, borderColor: cyan }]}><Text style={[s.dayBtnText, taskDays.includes(i) && { color: '#fff' }]}>{day}</Text></TouchableOpacity>
+                        <TouchableOpacity
+                          key={i}
+                          onPress={() => toggleDay(i)}
+                          accessibilityRole="checkbox"
+                          accessibilityState={{ checked: taskDays.includes(i) }}
+                          accessibilityLabel={`Toggle day ${day}`}
+                          style={[
+                            s.dayBtn,
+                            taskDays.includes(i)
+                              ? { backgroundColor: cyan, borderColor: cyan }
+                              : { backgroundColor: inputBg, borderColor: isDark ? 'rgba(255,255,255,0.14)' : 'rgba(15,23,42,0.16)' },
+                          ]}
+                        >
+                          <Text style={[s.dayBtnText, { color: taskDays.includes(i) ? '#fff' : text }]}>{day}</Text>
+                        </TouchableOpacity>
                       ))}
                     </View>
                   )}
@@ -592,8 +638,11 @@ const s = StyleSheet.create({
   addTaskBtnText: { fontSize: 14, fontWeight: '800' },
   addTaskForm: { padding: 16, borderRadius: 16, borderWidth: 1.5, marginBottom: 16 },
   daysRow: { flexDirection: 'row', justifyContent: 'space-between', marginTop: 12 },
-  dayBtn: { width: 34, height: 34, borderRadius: 10, borderWidth: 1, borderColor: 'rgba(255,255,255,0.1)', alignItems: 'center', justifyContent: 'center' },
-  dayBtnText: { fontSize: 12, fontWeight: '800', color: 'rgba(255,255,255,0.4)' },
+  // Border and label colour are supplied at render time from the theme tokens.
+// These were hardcoded to translucent white, which made the day pills and
+// their letters invisible in light mode until one was tapped.
+  dayBtn: { width: 34, height: 34, borderRadius: 10, borderWidth: 1, alignItems: 'center', justifyContent: 'center' },
+  dayBtnText: { fontSize: 12, fontWeight: '800' },
   confirmTaskBtn: { backgroundColor: primary, paddingHorizontal: 20, paddingVertical: 12, borderRadius: 12, justifyContent: 'center' },
   confirmTaskBtnText: { color: '#fff', fontSize: 13, fontWeight: '900' },
   threadRow: { flexDirection: 'row', alignItems: 'center', borderWidth: 1, borderRadius: 12, padding: 12, marginTop: 16, gap: 10 },

@@ -1,6 +1,6 @@
 const express = require('express');
 const router = express.Router();
-const { protect, isRoomMember } = require('../middleware/auth');
+const { protect, isRoomMember, getActiveRoomMemberIds } = require('../middleware/auth');
 const { prisma } = require('../config/database');
 const logger = require('../utils/logger');
 const NotificationService = require('../services/notificationService');
@@ -88,10 +88,7 @@ router.post('/:roomId', protect, isRoomMember, async (req, res) => {
 
     // Create notifications for all room members (except sender)
     try {
-      const roomMembers = req.room.members || [];
-      const recipientIds = roomMembers
-        .map(m => m.userId)
-        .filter(uid => uid && uid !== req.user.id);
+      const recipientIds = getActiveRoomMemberIds(req.room, req.user.id);
 
       // In-app notifications
       await Promise.allSettled(
@@ -112,13 +109,13 @@ router.post('/:roomId', protect, isRoomMember, async (req, res) => {
           req.user.username,
           req.room.name,
           roomId
-        ).catch(err => logger.warn('Push notification error for nudge:', err.message));
+        ).catch(() => logger.warn('Push notification failed for nudge'));
       }
-    } catch (notifyErr) {
-      logger.warn('Failed to create nudge notifications:', notifyErr.message);
+    } catch {
+      logger.warn('Nudge notification creation failed');
     }
     
-    logger.info(`Nudge sent in room ${roomId} by user ${req.user.id}`);
+    logger.info('Room nudge sent');
     
     res.json({
       success: true,
@@ -127,7 +124,7 @@ router.post('/:roomId', protect, isRoomMember, async (req, res) => {
     });
     
   } catch (error) {
-    logger.error('Error sending nudge:', error);
+    logger.error('Error sending nudge');
     res.status(500).json({
       success: false,
       message: 'Failed to send nudge'
@@ -177,7 +174,7 @@ router.get('/:roomId/can-send', protect, isRoomMember, async (req, res) => {
     });
     
   } catch (error) {
-    logger.error('Error checking nudge status:', error);
+    logger.error('Error checking nudge status');
     res.status(500).json({
       success: false,
       message: 'Failed to check nudge status'

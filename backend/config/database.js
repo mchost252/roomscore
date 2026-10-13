@@ -188,5 +188,6 @@ module.exports = {
   connectDatabase,
   disconnectDatabase,
   startKeepAlive,
-  stopKeepAlive
+  stopKeepAlive,
+  isSQLite
 };

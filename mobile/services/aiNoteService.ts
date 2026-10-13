@@ -57,6 +57,13 @@ export interface AINote {
   fromCache: boolean;
 }
 
+export interface AILocalContext {
+  currentTime: string;
+  currentDateTime: string;
+  locale: string;
+  timeZone: string;
+}
+
 export interface ClarificationQuestion {
   id: string;
   question: string;
@@ -106,6 +113,24 @@ async function clearCache(taskId: string): Promise<void> {
   try {
     await AsyncStorage.removeItem(cacheKey(taskId));
   } catch {}
+}
+
+function getAILocalContext(): AILocalContext {
+  const now = new Date();
+  const { locale, timeZone } = Intl.DateTimeFormat().resolvedOptions();
+  const resolvedLocale = locale || 'en';
+  const resolvedTimeZone = timeZone || 'UTC';
+
+  return {
+    currentTime: now.toISOString(),
+    currentDateTime: new Intl.DateTimeFormat(resolvedLocale, {
+      dateStyle: 'full',
+      timeStyle: 'short',
+      timeZone: resolvedTimeZone,
+    }).format(now),
+    locale: resolvedLocale,
+    timeZone: resolvedTimeZone,
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -235,6 +260,7 @@ export async function fetchAINote(params: {
   taskTitle: string;
   taskType?: string;
   priority?: string;
+  dueDate?: string;
   clarifications?: Record<string, string>;
   notesContext?: string;
   token: string;
@@ -258,6 +284,7 @@ export async function fetchAINote(params: {
   try {
     userProfile = await aiBehaviorEngine.getProfileSummary();
   } catch {}
+  const localContext = getAILocalContext();
 
 // 3. Call backend AI endpoint
   try {
@@ -272,9 +299,11 @@ export async function fetchAINote(params: {
         taskTitle,
         taskType,
         priority,
+        dueDate: params.dueDate,
         clarifications,
         notesContext,
         userProfile,
+        localContext,
       }),
     });
 
@@ -311,6 +340,87 @@ export async function fetchAINote(params: {
   } catch (err) {
     console.warn('[AINote] Fetch failed, no live AI note available:', err);
     return null;
+  }
+}
+
+export async function generateTaskSuggestion(params: {
+  taskTitle: string;
+  taskType?: string;
+  priority?: string;
+  dueDate?: string;
+  clarifications?: Record<string, string>;
+  notesContext?: string;
+  token: string;
+}): Promise<AINote | null> {
+  let userProfile: Record<string, any> = {};
+  try {
+    userProfile = await aiBehaviorEngine.getProfileSummary();
+  } catch (error) {
+    console.warn('[AINote] Could not load local AI preferences:', error);
+  }
+
+  try {
+    const response = await fetch(AI_TASK_ASSIST_URL, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${params.token}`,
+      },
+      body: JSON.stringify({
+        taskTitle: params.taskTitle,
+        taskType: params.taskType,
+        priority: params.priority,
+        dueDate: params.dueDate,
+        clarifications: params.clarifications || {},
+        userProfile,
+        localContext: getAILocalContext(),
+      }),
+    });
+
+    if (!response.ok) {
+      const errorBody = await response.json().catch(() => ({}));
+      if (errorBody.code === 'NO_API_KEY') {
+        console.warn('[AINote] AI is not configured on the task-assist service');
+        return null;
+      }
+      throw new Error(`Task suggestion request failed with status ${response.status}`);
+    }
+
+    const data = await response.json();
+    if (!data.note || typeof data.note !== 'object' || !Array.isArray(data.note.flow)) {
+      throw new Error('Task suggestion service returned an invalid plan');
+    }
+
+    return {
+      ...data.note,
+      taskId: '',
+      cachedAt: new Date().toISOString(),
+      fromCache: false,
+    };
+  } catch (error) {
+    console.warn('[AINote] Could not prepare a task suggestion:', error);
+    return null;
+  }
+}
+
+export async function cacheGeneratedAINote(
+  taskId: string,
+  note: AINote,
+  clarifications: Record<string, string> = {},
+): Promise<void> {
+  const cachedNote: AINote = {
+    ...note,
+    taskId,
+    cachedAt: new Date().toISOString(),
+    fromCache: false,
+  };
+  await setCache(taskId, cachedNote);
+
+  if (cachedNote.category) {
+    await aiBehaviorEngine.trackTaskCreated({
+      category: cachedNote.category,
+      clarifications,
+    });
   }
 }
 

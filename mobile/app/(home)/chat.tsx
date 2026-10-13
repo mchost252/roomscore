@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useCallback, useRef, useMemo } from 'react';
 import {
   View, Text, StyleSheet, TouchableOpacity, Switch,
-  Platform, StatusBar, Image, KeyboardAvoidingView,
+  StatusBar, Image, Platform,
   ActivityIndicator, ImageBackground, Modal, Pressable, ScrollView, Keyboard,
   InteractionManager, Alert,
 } from 'react-native';
@@ -13,10 +13,11 @@ import { Ionicons } from '@expo/vector-icons';
 import { LinearGradient } from 'expo-linear-gradient';
 import { BlurView } from 'expo-blur';
 import { Gesture, GestureDetector } from 'react-native-gesture-handler';
-import { useRouter, useLocalSearchParams } from 'expo-router';
+import { useRouter, useLocalSearchParams, useFocusEffect } from 'expo-router';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useTheme } from '../../context/ThemeContext';
 import { useAuth } from '../../context/AuthContext';
+import { useToast } from '../../context/ToastContext';
 import messageService, { FriendProfile } from '../../services/messageService';
 import sqliteService, { LocalDirectMessage } from '../../services/sqliteService';
 import syncEngine from '../../services/syncEngine';
@@ -27,8 +28,24 @@ import TypingIndicator from '../../components/messaging/TypingIndicator';
 import MessageRequestBanner from '../../components/messaging/MessageRequestBanner';
 import SwipeableRow from '../../components/messaging/SwipeableRow';
 import ConfirmationModal from '../../components/ConfirmationModal';
+import KeyboardAwareComposer from '../../components/messaging/KeyboardAwareComposer';
+import { useKeyboardInset } from '../../hooks/useKeyboardInset';
 import { FlashList } from '@shopify/flash-list';
-import { useReanimatedKeyboardAnimation } from 'react-native-keyboard-controller';
+import * as Clipboard from 'expo-clipboard';
+import { usePreventScreenCapture } from 'expo-screen-capture';
+import MessageActionSheet from '../../components/messaging/MessageActionSheet';
+import ForwardSheet from '../../components/messaging/ForwardSheet';
+import ForwardConfirmation from '../../components/messaging/ForwardConfirmation';
+import {
+  canForward,
+  forwardToTargets,
+  ForwardResult,
+  ForwardTarget,
+} from '../../services/forwardService';
+import AttachmentSheet, { PendingAttachment } from '../../components/messaging/AttachmentSheet';
+import { canDeleteForEveryone } from '../../utils/deleteWindow';
+import { enqueuePendingMedia } from '../../services/pendingMediaQueue';
+import { saveAttachmentToAppStorage, shareAttachment } from '../../services/shareService';
 
 const warmedChats = new Set<string>();
 const chatMessageCache = new Map<string, LocalDirectMessage[]>();
@@ -38,6 +55,11 @@ const chatMessageCache = new Map<string, LocalDirectMessage[]>();
 // inverted list's paddingTop (its visual bottom clearance) is right on the first
 // frame; onLayout replaces it with the real measurement one frame later.
 const COMPOSER_ESTIMATED_HEIGHT = 52;
+
+function DmAvatarCaptureGuard() {
+  usePreventScreenCapture('dm-avatar-preview');
+  return null;
+}
 
 function formatScrollDate(timestamp: number): string {
   const date = new Date(timestamp);
@@ -97,8 +119,10 @@ function reconcileMessageWindow(
 export default function ChatScreen() {
   const { colors, isDark } = useTheme();
   const { user } = useAuth();
+  const { showToast } = useToast();
   const router = useRouter();
   const insets = useSafeAreaInsets();
+  const keyboardInset = useKeyboardInset();
   const params = useLocalSearchParams<{
     friendId: string;
     friendUsername: string;
@@ -120,15 +144,26 @@ export default function ChatScreen() {
   const [loadingMore, setLoadingMore] = useState(false);
   const [isTyping, setIsTyping] = useState(false);
   const [isOnline, setIsOnline] = useState(false);
-  const [replyTo, setReplyTo] = useState<{ id: string; text: string; username?: string } | null>(null);
+  const [replyTo, setReplyTo] = useState<{
+  id: string;
+  text: string;
+  username?: string;
+  mediaType?: 'image' | 'file' | null;
+  mediaName?: string | null;
+} | null>(null);
+// Controlled composer text, so the attachment picker can send a caption that
+// was already typed when the picker was opened.
+const [inputText, setInputText] = useState('');
+const [pendingAttachment, setPendingAttachment] = useState<PendingAttachment | null>(null);
+const [showAttachmentSheet, setShowAttachmentSheet] = useState(false);
   const [showScrollDown, setShowScrollDown] = useState(false);
   const [friendProfile, setFriendProfile] = useState<FriendProfile | null>(null);
   const [coverImageFailed, setCoverImageFailed] = useState(false);
   const [headerHeight, setHeaderHeight] = useState(0);
   const [profileOpen, setProfileOpen] = useState(false);
+  const [avatarPreviewUri, setAvatarPreviewUri] = useState<string | null>(null);
   const [stageHeight, setStageHeight] = useState(0);
   const [composerHeight, setComposerHeight] = useState(COMPOSER_ESTIMATED_HEIGHT);
-  const [keyboardVisible, setKeyboardVisible] = useState(false);
   const [scrollDate, setScrollDate] = useState<string | null>(null);
   // Mute state. Previously the panel rendered a decorative View that looked like a
   // switch but was wired to nothing; is_muted has existed on the conversations
@@ -145,6 +180,15 @@ export default function ChatScreen() {
   const [clearChatModalVisible, setClearChatModalVisible] = useState(false);
   const [deleteFriendModalVisible, setDeleteFriendModalVisible] = useState(false);
   const [blockUserModalVisible, setBlockUserModalVisible] = useState(false);
+  const [messageActionTarget, setMessageActionTarget] = useState<LocalDirectMessage | null>(null);
+  const [attachmentActionTarget, setAttachmentActionTarget] = useState<LocalDirectMessage | null>(null);
+  // Forwarding opens a second modal, so the source is held separately from the
+  // action-sheet target: closing one must not clear the other.
+  const [forwardSource, setForwardSource] = useState<LocalDirectMessage | null>(null);
+  // Forward feedback gets its own card rather than the shared toast, so a generic
+  // string does not replace the destination names the user just picked.
+  const [forwardResults, setForwardResults] = useState<ForwardResult[]>([]);
+  const [forwardVisible, setForwardVisible] = useState(false);
   // Reaction state: messageId -> Reaction[] for display (emoji, count, reacted)
   const [reactions, setReactions] = useState<Record<string, Reaction[]>>({});
 
@@ -185,79 +229,31 @@ export default function ChatScreen() {
   // re-querying on every scroll to the visual top. Reset when the chat changes.
   const reachedOldestRef = useRef(false);
 
-  // Ensure smooth composer repositioning on keyboard show/hide. Some Android
-  // devices don't settle the window resize immediately; explicitly measure the
-  // input wrapper and update composerHeight to remove persistent gaps.
   useEffect(() => {
-    // Accept the keyboard event when available so OEM-reported keyboard height
-    // can be used as an extra hint for layout/scrolling. Fall back to measuring
-    // the input wrapper when the event is not provided.
-    const onShow = (e?: any) => {
-      setKeyboardVisible(true);
-      // If the native event provides the keyboard height, try to use it to
-      // ensure the composer is positioned above the keyboard immediately.
-      const kbHeight = e?.endCoordinates?.height || 0;
-
-      // measure shortly after the keyboard settles, and again later for laggy OEMs
-      const measureNow = () => {
-        try {
-          if (inputWrapRef.current && inputWrapRef.current.measure) {
-            inputWrapRef.current.measure((_x: number, _y: number, _w: number, h: number) => {
-              if (h && h !== composerHeight) setComposerHeight(h);
-            });
-          }
-        } catch (err) {
-          // best-effort
-        }
-      };
-
-      // Immediate scroll to newest message so the composer doesn't get occluded.
-      try {
-        flatListRef.current?.scrollToIndex?.({ index: 0, animated: true });
-      } catch (err) {
+    const subscription = Keyboard.addListener('keyboardDidShow', () => {
+      if (!isNearBottomRef.current) return;
+      requestAnimationFrame(() => {
         try { flatListRef.current?.scrollToOffset?.({ offset: 0, animated: true }); } catch {}
-      }
-
-      // Measure shortly after show (typical) and again after a longer delay to
-      // catch OEMs that animate the keyboard more slowly.
-      setTimeout(measureNow, 120);
-      setTimeout(measureNow, 350 + (kbHeight ? Math.min(200, Math.round(kbHeight / 4)) : 0));
-    };
-    const onHide = () => {
-      setKeyboardVisible(false);
-      // remeasure after hide to remove possible gap
-      setTimeout(() => {
-        try {
-          if (inputWrapRef.current && inputWrapRef.current.measure) {
-            inputWrapRef.current.measure((_x: any, _y: any, _w: any, h: number) => {
-              if (h && h !== composerHeight) setComposerHeight(h);
-            });
-          }
-        } catch (e) {
-          // ignore — best-effort
-        }
-      }, 80);
-    };
-
-    const showSub = Keyboard.addListener('keyboardDidShow', onShow);
-    const hideSub = Keyboard.addListener('keyboardDidHide', onHide);
-    return () => {
-      showSub.remove();
-      hideSub.remove();
-    };
-  }, [composerHeight]);
+      });
+    });
+    return () => subscription.remove();
+  }, []);
   // Track requestStatus to avoid stale closures in async callbacks
   const requestStatusRef = useRef(initialRequestStatus);
+  useFocusEffect(useCallback(() => {
+    if (requestStatusRef.current !== 'accepted' && requestStatusRef.current !== 'none') return;
+    const now = Date.now();
+    if (now - lastMarkReadCall.current <= 2000) return;
+    lastMarkReadCall.current = now;
+    messageService.markAsRead(friendId).catch(error => {
+      console.warn('[Chat] Failed to mark messages as read on focus:', error);
+    });
+  }, [friendId]));
   const isUserScrollingRef = useRef(false);
   // True while the viewport is pinned near the end of the list. Gates the
   // auto-scrolls below so we never yank a user who is reading scrollback.
   const isNearBottomRef = useRef(true);
   const datePillTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const { height: keyboardHeight } = useReanimatedKeyboardAnimation();
-  const composerKeyboardStyle = useAnimatedStyle(() => ({
-    transform: [{ translateY: keyboardHeight.value }],
-  }));
-
   // Reset init guard when friendId changes.
   // Skipped on first mount: the useState initialisers above already seeded
   // messages/loading from the cache, and repeating that work here caused a
@@ -282,39 +278,6 @@ export default function ChatScreen() {
     if (friendId) chatMessageCache.set(friendId, messages);
   }, [friendId, messages]);
 
-  useEffect(() => {
-    const showEvent = Platform.OS === 'ios' ? 'keyboardWillShow' : 'keyboardDidShow';
-    const hideEvent = Platform.OS === 'ios' ? 'keyboardWillHide' : 'keyboardDidHide';
-    const showSubscription = Keyboard.addListener(showEvent, () => setKeyboardVisible(true));
-    const hideSubscription = Keyboard.addListener(hideEvent, () => setKeyboardVisible(false));
-    return () => {
-      showSubscription.remove();
-      hideSubscription.remove();
-    };
-  }, []);
-
-  // When the keyboard hides, re-measure the composer wrapper after the
-  // layout pass so composerHeight is accurate and no gap remains under the
-  // input. This guards against platform quirks where KeyboardAvoidingView or
-  // windowSoftInputMode resizing leaves stale values until remount.
-  useEffect(() => {
-    if (!inputWrapRef.current) return;
-    if (!keyboardVisible) {
-      const id = setTimeout(() => {
-        try {
-          // measure(callback) -> x,y,width,height,pageX,pageY
-          inputWrapRef.current.measure((_x: any, _y: any, _w: any, h: number) => {
-            if (h && h > 0) setComposerHeight(h);
-          });
-        } catch (e) {
-          // ignore — best-effort
-        }
-      }, 80);
-      return () => clearTimeout(id);
-    }
-    return;
-  }, [keyboardVisible]);
-
   // Animation values
   const sheetOffset = useSharedValue(0);
   const sheetStartOffset = useSharedValue(0);
@@ -325,9 +288,6 @@ export default function ChatScreen() {
   // ─── Colors ─────────────────────────────────────────────
   const bg = isDark ? '#080810' : '#f8f9ff';
   const sheetBg = isDark ? '#12121e' : '#ffffff';
-  // Same rgb as sheetBg at zero alpha, for the composer fade gradient. Must match
-  // sheetBg exactly or the band shows as a tinted edge.
-  const sheetBgTransparent = isDark ? 'rgba(18,18,30,0)' : 'rgba(255,255,255,0)';
   const glassHeader = isDark ? '#0d0d17' : '#f8f9ff';
   const textColor = isDark ? '#f1f5f9' : '#1e293b';
   const subtextColor = isDark ? 'rgba(255,255,255,0.45)' : 'rgba(0,0,0,0.4)';
@@ -517,7 +477,21 @@ export default function ChatScreen() {
           setMessages(prev =>
             prev.map(m =>
               m.local_id === data.localId || m.id === data.localId
-                ? { ...m, id: data.serverId, status: 'sent' as const, synced: 1 }
+                ? {
+                    ...m,
+                    id: data.serverId,
+                    status: 'sent' as const,
+                    synced: 1,
+                    content: data.serverMessage?.content ?? m.content,
+                    media_url: data.serverMessage?.mediaUrl ?? m.media_url ?? null,
+                    media_type: data.serverMessage?.mediaType ?? m.media_type ?? null,
+                    media_name: data.serverMessage?.mediaName ?? m.media_name ?? null,
+                    media_size: data.serverMessage?.mediaSize ?? m.media_size ?? null,
+                    forwarded: data.serverMessage
+                      ? (data.serverMessage.forwarded ? 1 : 0)
+                      : m.forwarded ?? 0,
+                    forward_count: data.serverMessage?.forwardCount ?? m.forward_count ?? 0,
+                  }
                 : m
             )
           );
@@ -556,6 +530,25 @@ export default function ChatScreen() {
       })
     );
 
+    unsubs.push(
+      messageService.on('message:deleted', (data: { messageId?: string; localId?: string }) => {
+        const messageId = data.messageId || data.localId;
+        if (!messageId) return;
+        setMessages(prev => {
+          const next = prev.filter(message => message.id !== messageId && message.local_id !== messageId);
+          chatMessageCache.set(friendId, next);
+          return next;
+        });
+        setReactions(prev => {
+          if (!prev[messageId]) return prev;
+          const next = { ...prev };
+          delete next[messageId];
+          return next;
+        });
+        setReplyTo(prev => prev?.id === messageId ? null : prev);
+      })
+    );
+
     // ── messages_synced — delta sync found new messages from server ──
     unsubs.push(
       messageService.on('messages_synced', async (syncedFriendId: string) => {
@@ -581,6 +574,9 @@ export default function ChatScreen() {
       messageService.on('presence:changed', (data: { userId: string; isOnline: boolean }) => {
         if (data.userId === friendId) setIsOnline(data.isOnline);
       })
+    );
+    unsubs.push(
+      syncEngine.on('socket:disconnected', () => setIsOnline(false))
     );
 
     // ── friend_removed ──
@@ -629,8 +625,17 @@ export default function ChatScreen() {
         // Optimistic / incremental update for snappy UI
         setReactions(prev => {
           const current = (prev[msgId] || []).slice();
-          const idx = current.findIndex(r => r.emoji === emoji);
+          let idx = current.findIndex(r => r.emoji === emoji);
           if (action === 'add') {
+            if (userId === user?.id) {
+              for (let i = current.length - 1; i >= 0; i -= 1) {
+                if (current[i].reacted && current[i].emoji !== emoji) {
+                  if (current[i].count <= 1) current.splice(i, 1);
+                  else current[i] = { ...current[i], count: current[i].count - 1, reacted: false };
+                }
+                idx = current.findIndex(r => r.emoji === emoji);
+              }
+            }
             if (idx === -1) {
               // add new reaction chip (reacted only for this user)
               current.push({ emoji, count: 1, reacted: userId === user?.id });
@@ -688,29 +693,134 @@ export default function ChatScreen() {
   }, [friendId, user]);
 
   // ─── Send Message ─────────────────────────────────────
-  const handleSend = useCallback(async (text: string) => {
-    if (!user || !friendId) return;
-    
-    // If status is 'removed', send a new friend request instead of message
-    if (requestStatus === 'removed') {
-      const result = await messageService.sendFriendRequest(friendId, text);
-      if (result.success) {
-        setRequestStatus('pending_sent');
-        setRequestId(result.requestId || null);
+  // Text is optional because a bare photo or document is a valid DM. The
+  // attachment is passed explicitly rather than read from state so the same
+  // path serves both the composer button and the picker callback.
+  const sendMessage = useCallback(
+    async (body: string, attachment: PendingAttachment | null) => {
+      if (!user || !friendId) return;
+
+      if (requestStatus === 'removed') {
+        // Friend requests are text-only; an attachment cannot ride along here.
+        if (!body) return;
+        const result = await messageService.sendFriendRequest(friendId, body);
+        if (result.success) {
+          setRequestStatus('pending_sent');
+          setRequestId(result.requestId || null);
+        }
+        return;
       }
-      return;
-    }
-    
-    await messageService.sendMessage(
-      friendId, text, friendUsername, friendAvatar || null,
-      replyTo ? { id: replyTo.id, text: replyTo.text } : undefined,
-    );
-    setReplyTo(null);
-  }, [friendId, user, replyTo, friendUsername, friendAvatar, requestStatus]);
+
+      if (!body && !attachment) return;
+
+      // Clear the reply before awaiting so the preview strip disappears with the
+      // send, and so a mid-await render cannot re-submit the same reply target.
+      const replyTarget = replyTo;
+      setReplyTo(null);
+
+      await messageService.sendMessage(
+        friendId, body, friendUsername, friendAvatar || null,
+        replyTarget ? { id: replyTarget.id, text: replyTarget.text } : undefined,
+        attachment
+          ? {
+              mediaUrl: attachment.mediaUrl,
+              mediaType: attachment.mediaType,
+              mediaName: attachment.mediaName,
+              mediaSize: attachment.mediaSize,
+            }
+          : undefined,
+      );
+    },
+    [friendId, user, replyTo, friendUsername, friendAvatar, requestStatus],
+  );
+
+  const handleSend = useCallback(
+async (text: string) => {
+    const body = text.trim();
+    if (!body && !pendingAttachment) return;
+    // Clear before awaiting. messageService.sendMessage writes to SQLite and
+    // notifies the UI synchronously, so a render landing mid-await repopulated
+    // the controlled input from the stale external value and the text looked
+    // like it had been retyped after sending.
+    setInputText('');
+    setPendingAttachment(null);
+    await sendMessage(body, pendingAttachment);
+  },
+  [sendMessage, pendingAttachment],
+  );
+
+  const handleAttachmentPicked = useCallback(
+    async (attachment: PendingAttachment) => {
+      setShowAttachmentSheet(false);
+      // The sheet already merged the composer text into attachment.caption.
+      const body = attachment.caption?.trim() || '';
+      setInputText('');
+
+      // Offline: write the message now with its clock icon and queue the upload.
+      if (attachment.deferred) {
+        const replyTarget = replyTo;
+        setReplyTo(null);
+        const localId = `local_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+        setMessages(prev => {
+          // Dedupe by local id; queued entries can be enqueued twice if the
+          // watcher and an explicit flush race.
+          if (prev.some(m => m.local_id === localId)) return prev;
+          const next = [...prev, {
+            id: localId,
+            local_id: localId,
+            from_user_id: user?.id || '',
+            to_user_id: friendId || '',
+            content: body,
+            status: 'sending' as const,
+            reply_to_id: replyTarget?.id || null,
+            reply_to_text: replyTarget?.text || null,
+            media_url: attachment.uri || null,
+            media_type: attachment.mediaType,
+            media_name: attachment.mediaName ?? null,
+            media_size: attachment.mediaSize ?? null,
+            created_at: Date.now(),
+            synced: 0,
+          } as LocalDirectMessage];
+          chatMessageCache.set(friendId, next);
+          return next;
+        });
+        await enqueuePendingMedia({
+          localId,
+          kind: 'dm',
+          conversationId: friendId,
+          fileUri: attachment.uri,
+          mediaType: attachment.mediaType,
+          mediaName: attachment.mediaName,
+          mediaSize: attachment.mediaSize,
+          caption: body,
+          replyToId: replyTarget?.id ?? null,
+          folder: `krios/chat/dm/${friendId}`,
+        });
+        return;
+      }
+
+      await sendMessage(body, { ...attachment, caption: undefined });
+    },
+    [sendMessage, replyTo, friendId, user?.id],
+  );
 
   // ─── Retry Failed ─────────────────────────────────────
   const handleRetry = useCallback(async (msg: LocalDirectMessage) => {
-    await messageService.retryMessage(msg.local_id, msg.to_user_id, msg.content, msg.reply_to_id);
+    await messageService.retryMessage(
+      msg.local_id,
+      msg.to_user_id,
+      msg.content,
+      msg.reply_to_id,
+      // Resend the attachment too, so a failed photo is not lost on retry.
+      msg.media_url
+        ? {
+            mediaUrl: msg.media_url,
+            mediaType: msg.media_type || 'file',
+            mediaName: msg.media_name || undefined,
+            mediaSize: msg.media_size ?? undefined,
+          }
+        : undefined,
+    );
   }, []);
 
   // ─── Reply ────────────────────────────────────────────
@@ -718,10 +828,37 @@ export default function ChatScreen() {
     const isFromFriend = msg.from_user_id === friendId;
     setReplyTo({
       id: msg.id,
-      text: msg.content,
+      // Media messages have no text; label them so the reply preview is readable.
+      text: msg.content?.trim()
+        || (msg.media_type === 'image' ? 'Photo' : msg.media_type === 'file' ? (msg.media_name || 'Document') : ''),
+      mediaType: msg.media_type,
+      mediaName: msg.media_name,
       username: isFromFriend ? friendUsername : 'You',
     });
   }, [friendId, friendUsername]);
+
+  const handleDeleteMessage = useCallback((message: LocalDirectMessage, scope: 'me' | 'everyone') => {
+    const messageId = message.id || message.local_id;
+    setMessages(prev => {
+      const next = prev.filter(item => item.id !== messageId && item.local_id !== messageId);
+      chatMessageCache.set(friendId, next);
+      return next;
+    });
+    setReactions(prev => {
+      const next = { ...prev };
+      delete next[messageId];
+      return next;
+    });
+    setReplyTo(prev => prev?.id === messageId ? null : prev);
+    void messageService.deleteMessage(message, scope);
+  }, [friendId]);
+
+  const handleActionReaction = useCallback(async (message: LocalDirectMessage, emoji: string) => {
+    const messageId = message.id || message.local_id;
+    const selected = (reactions[messageId] || []).find(reaction => reaction.reacted)?.emoji;
+    if (selected === emoji) await messageService.removeMessageReaction(messageId, emoji);
+    else await messageService.addMessageReaction(messageId, emoji);
+  }, [reactions]);
 
   // ─── Load More (older messages — triggered at TOP of list) ──
   const handleLoadMore = useCallback(async () => {
@@ -1024,22 +1161,44 @@ export default function ChatScreen() {
         <ChatBubble
           message={item}
           isMine={isMine}
-          onRetry={handleRetry}
-          onReply={handleReply}
-          reactions={msgReactions}
-        />
+onRetry={handleRetry}
+      onReply={handleReply}
+      onLongPress={setMessageActionTarget}
+onAttachmentLongPress={setAttachmentActionTarget}
+onJumpToReply={handleJumpToReply}
+      highlighted={(item as any).__flash === 1}
+      reactions={msgReactions}
+      />
       </SwipeableRow>
+    );
+    const dividerData = item as LocalDirectMessage & {
+      __showDateDivider?: boolean;
+      __dateLabel?: string;
+    };
+    const messageRow = (
+      <View>
+        {dividerData.__showDateDivider && (
+          <View style={styles.dateDivider}>
+            <View style={[styles.dateDividerLine, { backgroundColor: borderColor }]} />
+            <Text style={[styles.dateDividerLabel, { color: subtextColor }]}>
+              {dividerData.__dateLabel}
+            </Text>
+            <View style={[styles.dateDividerLine, { backgroundColor: borderColor }]} />
+          </View>
+        )}
+        {bubble}
+      </View>
     );
 
     if (isNew) {
       return (
         <Animated.View entering={FadeInDown.duration(200)}>
-          {bubble}
+          {messageRow}
         </Animated.View>
       );
     }
-    return bubble;
-  }, [user, handleRetry, handleReply, reactions]);
+    return messageRow;
+  }, [user, handleRetry, reactions, borderColor, subtextColor]);
 
   // Track how many messages were appended at the tail since the last render, so
   // the inverted list knows how many head items (index 0..n) are genuinely new
@@ -1053,6 +1212,10 @@ export default function ChatScreen() {
 
   const keyExtractor = useCallback((item: LocalDirectMessage) => item.local_id || item.id, []);
 
+  // ─── Reply-jump highlight ───────────────────────────────────────────────────
+  const [flashId, setFlashId] = useState<string | null>(null);
+  const flashTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+
   /**
    * Data for the inverted list: newest message first.
    *
@@ -1063,16 +1226,121 @@ export default function ChatScreen() {
    * on-screen window gets rendered instead of everything down to the bottom.
    */
   const invertedMessages = useMemo(() => {
-    return [...messages].reverse().map(msg => ({
+    const reversed = [...messages].reverse();
+    return reversed.map((msg, index) => {
+      const olderMessage = reversed[index + 1];
+      const messageDate = new Date(msg.created_at);
+      const olderDate = olderMessage ? new Date(olderMessage.created_at) : null;
+      return {
       ...msg,
       // Inject reactions directly into data item so FlashList detects change
       __reactions: (reactions[msg.id] || reactions[msg.local_id] || []).map(r => `${r.emoji}:${r.count}:${r.reacted ? 1 : 0}`).join(','),
-    }));
-  }, [messages, reactions]);
+      // Injected so FlashList sees a changed field and re-renders the cell.
+      __flash: flashId === (msg.id || msg.local_id) ? 1 : 0,
+      __showDateDivider: !olderDate || messageDate.toDateString() !== olderDate.toDateString(),
+      __dateLabel: formatScrollDate(messageDate.getTime()),
+    };
+    });
+  }, [messages, reactions, flashId]);
+
+  // ─── Jump to the message a reply quotes ─────────────────────────────────────
+  // The list is inverted, so the index in the reversed array is what the list
+  // expects; a negative index means the target is not loaded locally.
+  const handleJumpToReply = useCallback((replyToId: string) => {
+    const reversedIndex = invertedMessages.findIndex(
+      m => m.id === replyToId || m.local_id === replyToId,
+    );
+    if (reversedIndex < 0) return;
+
+    try {
+      flatListRef.current?.scrollToIndex({
+        index: reversedIndex,
+        animated: true,
+        viewPosition: 0.08,
+      });
+    } catch {
+      flatListRef.current?.scrollToOffset({ offset: 0, animated: true });
+      return;
+    }
+
+    if (flashTimer.current) clearTimeout(flashTimer.current);
+    setFlashId(replyToId);
+    flashTimer.current = setTimeout(() => setFlashId(null), 1400);
+  }, [invertedMessages]);
+
+  useEffect(() => () => {
+    if (flashTimer.current) clearTimeout(flashTimer.current);
+  }, []);
+
+  const actionTarget = attachmentActionTarget || messageActionTarget;
 
   return (
     <View style={[styles.root, { backgroundColor: bg }]}>
+      <MessageActionSheet
+        visible={!!actionTarget}
+        attachmentOnly={!!attachmentActionTarget}
+        canDeleteForEveryone={
+          actionTarget?.from_user_id === user?.id &&
+          canDeleteForEveryone({ created_at: actionTarget?.created_at })
+        }
+        onClose={() => {
+          setMessageActionTarget(null);
+          setAttachmentActionTarget(null);
+        }}
+        onReply={() => actionTarget && handleReply(actionTarget)}
+        onCopy={() => { if (actionTarget) void Clipboard.setStringAsync(actionTarget.content); }}
+        onForward={
+          actionTarget && canForward(actionTarget)
+            ? () => setForwardSource(actionTarget)
+            : undefined
+        }
+        onDeleteForMe={() => actionTarget && handleDeleteMessage(actionTarget, 'me')}
+        onDeleteForEveryone={() => actionTarget && handleDeleteMessage(actionTarget, 'everyone')}
+        onReaction={actionTarget ? emoji => { void handleActionReaction(actionTarget, emoji); } : undefined}
+        onShare={() => {
+          const target = attachmentActionTarget;
+          if (!target?.media_url) return;
+          void shareAttachment(target.media_url, target.media_type, target.media_name).catch(error => {
+            console.warn('[Chat] Failed to share attachment:', error);
+            Alert.alert('Unable to share attachment', 'Please try again.');
+          });
+        }}
+        onSave={() => {
+          const target = attachmentActionTarget;
+          if (!target?.media_url) return;
+          void saveAttachmentToAppStorage(target.media_url, target.media_name).then(() => {
+            showToast({ message: 'Saved to Krios storage on this device', type: 'success' });
+          }).catch(error => {
+            console.warn('[Chat] Failed to save attachment:', error);
+            Alert.alert('Unable to save attachment', 'Please try again.');
+          });
+        }}
+      />
       <StatusBar barStyle={isDark ? 'light-content' : 'dark-content'} />
+
+      {/* Forwarding. The sheet only picks targets; sending happens here so the
+          toast can report a partial failure across several destinations. */}
+      <ForwardSheet
+        visible={!!forwardSource}
+        sourceId={forwardSource?.id || ''}
+        onClose={() => setForwardSource(null)}
+        onForward={async (targets: ForwardTarget[]) => {
+          const source = forwardSource;
+          setForwardSource(null);
+          if (!source) return;
+          // The confirmation card names the destinations, so a plain toast was
+          // never going to tell the user whether it landed in the right chats.
+          const results = await forwardToTargets(source.id, targets);
+          setForwardResults(results);
+          setForwardVisible(true);
+        }}
+      />
+
+      <ForwardConfirmation
+        visible={forwardVisible}
+        results={forwardResults}
+        onDismiss={() => setForwardVisible(false)}
+      />
 
       {/* ── Glass Header ── */}
       <View
@@ -1094,7 +1362,17 @@ export default function ChatScreen() {
           </TouchableOpacity>
 
           <Animated.View style={[styles.headerIdentity, headerIdentityAnimatedStyle]}>
-          <TouchableOpacity onPress={openProfile} activeOpacity={0.8} style={styles.headerAvatarWrap}>
+          <TouchableOpacity
+            onPress={() => {
+              const avatarUri = friendProfile?.avatar || friendAvatar;
+              if (avatarUri) setAvatarPreviewUri(avatarUri);
+              else openProfile();
+            }}
+            activeOpacity={0.8}
+            style={styles.headerAvatarWrap}
+            accessibilityRole="button"
+            accessibilityLabel={`View ${friendUsername}'s profile photo`}
+          >
             {(friendProfile?.avatar || friendAvatar) ? (
               <Image source={{ uri: friendProfile?.avatar || friendAvatar }} style={styles.headerAvatar} />
             ) : (
@@ -1110,14 +1388,20 @@ export default function ChatScreen() {
           </TouchableOpacity>
 
           {/* Name + status */}
-          <View style={styles.headerInfo}>
+          <TouchableOpacity
+            onPress={openProfile}
+            activeOpacity={0.8}
+            style={styles.headerInfo}
+            accessibilityRole="button"
+            accessibilityLabel={`View ${friendUsername}'s profile`}
+          >
             <Text style={[styles.headerName, { color: profileOpen ? '#ffffff' : textColor }]} numberOfLines={1}>
               {friendUsername}
             </Text>
             <Text style={[styles.headerStatus, { color: isOnline ? '#22c55e' : profileOpen ? 'rgba(255,255,255,0.75)' : subtextColor }]}>
               {isTyping ? 'typing...' : isOnline ? 'online' : 'offline'}
             </Text>
-          </View>
+          </TouchableOpacity>
           </Animated.View>
 
           {/* Pending badge */}
@@ -1181,6 +1465,51 @@ export default function ChatScreen() {
         </Pressable>
       </Modal>
 
+      <Modal
+        visible={!!avatarPreviewUri}
+        transparent
+        animationType="fade"
+        statusBarTranslucent
+        onRequestClose={() => setAvatarPreviewUri(null)}
+      >
+        {Platform.OS !== 'web' && avatarPreviewUri && <DmAvatarCaptureGuard />}
+        <Pressable
+          onPress={() => setAvatarPreviewUri(null)}
+          style={{
+            flex: 1,
+            backgroundColor: 'rgba(0,0,0,0.96)',
+            alignItems: 'center',
+            justifyContent: 'center',
+          }}
+          accessibilityRole="button"
+          accessibilityLabel="Close profile photo"
+        >
+          {avatarPreviewUri && (
+            <Image
+              source={{ uri: avatarPreviewUri }}
+              style={{ width: '100%', height: '75%' }}
+              resizeMode="contain"
+              accessibilityLabel={`${friendUsername}'s profile photo`}
+            />
+          )}
+          <View
+            style={{
+              position: 'absolute',
+              top: insets.top + 16,
+              right: 18,
+              width: 44,
+              height: 44,
+              borderRadius: 22,
+              alignItems: 'center',
+              justifyContent: 'center',
+              backgroundColor: 'rgba(255,255,255,0.16)',
+            }}
+          >
+            <Ionicons name="close" size={24} color="#ffffff" />
+          </View>
+        </Pressable>
+      </Modal>
+
       {/* Confirmation Modals */}
       <ConfirmationModal
         visible={clearChatModalVisible}
@@ -1229,11 +1558,7 @@ export default function ChatScreen() {
         destructive
       />
 
-      <KeyboardAvoidingView
-        style={styles.flex}
-        behavior={Platform.OS === 'ios' ? 'padding' : undefined}
-        keyboardVerticalOffset={0}
-      >
+      <View style={styles.flex}>
         <View style={styles.stage} onLayout={(event) => setStageHeight(event.nativeEvent.layout.height)}>
           <Animated.View style={[styles.profileLayer, profileContentAnimatedStyle]}>
             <ScrollView
@@ -1405,9 +1730,7 @@ export default function ChatScreen() {
                 // on an already-rendered bubble actually appear.
                 // Inverted: the content start is the visual BOTTOM, so composer
                 // clearance is paddingTop rather than paddingBottom.
-                contentContainerStyle={messages.length === 0
-                  ? { ...styles.listContent, paddingTop: composerHeight + 12 }
-                  : { ...styles.listContent, paddingTop: composerHeight + 12 }}
+                contentContainerStyle={styles.listContent}
                 showsVerticalScrollIndicator={false}
                 onScroll={onScroll ? (e) => { messageService.emit('picker:close_all'); onScroll(e); } : undefined}
                 onScrollBeginDrag={() => {
@@ -1462,7 +1785,7 @@ export default function ChatScreen() {
                         loading={requestLoading}
                         onAccept={handleAcceptRequest}
                         onDecline={handleDeclineRequest}
-                        onBlock={() => setBlockUserModalVisible(true)}
+onBlock={() => setBlockUserModalVisible(true)}
                       />
                     )}
                     {requestStatus === 'removed' && (
@@ -1481,12 +1804,13 @@ export default function ChatScreen() {
                       </View>
                     )}
                     <TypingIndicator isDark={isDark} visible={isTyping} username={friendUsername} />
+                    <View style={{ height: composerHeight + insets.bottom + keyboardInset + 12 }} />
                   </>
                 }
                 ListEmptyComponent={null}
               />
               {!loading && messages.length === 0 && requestStatus !== 'removed' && (
-                <View pointerEvents="none" style={[styles.emptyOverlay, { bottom: composerHeight + 12 }]}>
+                <View pointerEvents="none" style={[styles.emptyOverlay, { bottom: composerHeight + insets.bottom + keyboardInset + 12 }]}>
                   <View style={[styles.emptyChat, { transform: [{ translateY: -40 }] }]}>
                     <View style={[styles.emptyIcon, {
                       backgroundColor: isDark ? 'rgba(99,102,241,0.1)' : 'rgba(99,102,241,0.06)'
@@ -1515,34 +1839,15 @@ export default function ChatScreen() {
                   style={[styles.scrollFab, {
                     backgroundColor: isDark ? 'rgba(40,40,60,0.9)' : 'rgba(255,255,255,0.95)',
                     borderColor,
+                    bottom: composerHeight + insets.bottom + keyboardInset + 14,
                   }]}
                   onPress={() => scrollToBottom()}
                   activeOpacity={0.8}
                 >
-                  <Ionicons name="chevron-down" size={20} color={accentColor} />
+                  <Ionicons name="chevron-down" size={16} color={accentColor} />
                 </TouchableOpacity>
               )}
             </Animated.View>
-
-          {/* Fade-out band above the composer.
-              Messages used to slide visibly under the transparent composer; now
-              they dissolve just before reaching it, the way WhatsApp/Telegram do.
-
-              Implemented as a gradient to the sheet's own background colour rather
-              than a MaskedView alpha mask. MaskedView forces an offscreen render
-              pass over the whole list on every frame, which is exactly the cost
-              this screen cannot afford on a low-end device. Because the sheet
-              background is a solid colour, fading to it is visually identical to a
-              real mask for a fraction of the work.
-
-              Both stops use the SAME rgb with different alpha on purpose — a
-              literal 'transparent' stop renders as transparent-black on Android and
-              would haze the messages grey. */}
-          <LinearGradient
-            colors={[sheetBgTransparent, sheetBg]}
-            style={[styles.composerFade, { bottom: composerHeight }]}
-            pointerEvents="none"
-          />
 
           {/* Pending Sent Info Bar */}
           {isPendingSent && !loading && (
@@ -1560,39 +1865,41 @@ export default function ChatScreen() {
         </View>
           </Animated.View>
 
-          <Animated.View
+          <KeyboardAwareComposer
             ref={inputWrapRef}
+            guardColor={isDark ? '#080810' : '#f8f9ff'}
             onLayout={(event) => setComposerHeight(event.nativeEvent.layout.height)}
-            style={[styles.inputWrap, composerKeyboardStyle, {
-              // Keep the wrapper transparent so custom chat backgrounds remain visible.
-              // Messages will visually dissolve into the background using the fade band
-              // above the composer rather than being covered by a full-width opaque bar.
+            style={[styles.inputWrap, {
+              // The composer owns its own measured bottom clearance; the wrapper
+              // remains transparent so chat backgrounds stay visible.
               backgroundColor: 'transparent',
-              bottom: Platform.OS === 'android' && !keyboardVisible
-                ? -Math.max(insets.bottom, 6)
-                : 0,
-              paddingBottom: Platform.OS === 'ios'
-                ? Math.max(insets.bottom, 8)
-                : keyboardVisible ? 4 : Math.max(insets.bottom, 6),
               paddingTop: 0,
             }]}
           >
             <MessageInput
+              value={inputText}
+              onChangeText={setInputText}
               onSend={handleSend}
               onTyping={handleTyping}
+              onPlusPress={() => setShowAttachmentSheet(true)}
               replyTo={replyTo}
               onCancelReply={() => setReplyTo(null)}
               disabled={isInputLocked}
               onFocus={() => {
-                setKeyboardVisible(true);
                 if (profileOpen) closeProfile();
               }}
               onBlur={() => {
-                setKeyboardVisible(false);
                 handleTyping(false);
               }}
             />
-          </Animated.View>
+          </KeyboardAwareComposer>
+          <AttachmentSheet
+            visible={showAttachmentSheet}
+            onClose={() => setShowAttachmentSheet(false)}
+            onPicked={handleAttachmentPicked}
+            folder={`krios/chat/dm/${friendId}`}
+            initialCaption={inputText}
+          />
           <GestureDetector gesture={sheetGesture}>
             <Animated.View
               style={[
@@ -1606,7 +1913,7 @@ export default function ChatScreen() {
             </Animated.View>
           </GestureDetector>
         </View>
-      </KeyboardAvoidingView>
+      </View>
     </View>
   );
 }
@@ -1615,6 +1922,19 @@ const styles = StyleSheet.create({
   root: { flex: 1 },
   flex: { flex: 1 },
   stage: { flex: 1, position: 'relative', overflow: 'hidden' },
+  dateDivider: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    marginHorizontal: 26,
+    marginVertical: 14,
+  },
+  dateDividerLine: { flex: 1, height: StyleSheet.hairlineWidth },
+  dateDividerLabel: {
+    fontSize: 11,
+    fontWeight: '700',
+    letterSpacing: 0.2,
+  },
 
   profileLayer: {
     ...StyleSheet.absoluteFillObject,
@@ -1861,17 +2181,6 @@ const styles = StyleSheet.create({
   
   // List
   listContent: { paddingVertical: 12, paddingHorizontal: 4 },
-  // Sits directly on top of the composer's upper edge; `bottom` is set inline from
-  // the measured composerHeight.
-  composerFade: {
-    position: 'absolute',
-    left: 0,
-    right: 0,
-    // Slightly smaller fade band to avoid obscuring custom backgrounds while
-    // still dissolving bubbles before they reach the composer.
-    height: 12,
-    zIndex: 2,
-  },
   listEmpty: { flex: 1, justifyContent: 'center' },
 
   // Load more at top (non-layout-shifting)
@@ -1925,9 +2234,10 @@ const styles = StyleSheet.create({
   
   // Scroll FAB
   scrollFab: {
-    position: 'absolute', right: 16, bottom: 90,
-    width: 38, height: 38, borderRadius: 19,
+    position: 'absolute', right: 16, bottom: 94,
+    width: 30, height: 30, borderRadius: 15,
     borderWidth: 1, alignItems: 'center', justifyContent: 'center',
+    zIndex: 25,
     shadowColor: '#000', shadowOffset: { width: 0, height: 4 },
     shadowOpacity: 0.2, shadowRadius: 8, elevation: 6,
   },

@@ -3,9 +3,16 @@ export const NOTIFICATION_TYPES = {
   FRIEND_REQUEST: 'friend_request',
   FRIEND_REQUEST_ACCEPTED: 'friend_request_accepted',
   ROOM_INVITE: 'room_invite',
+  ROOM_JOIN_REQUESTED: 'room_join_requested',
+  ROOM_JOIN_REJECTED: 'room_join_rejected',
   ROOM_JOINED: 'room_joined',
   ROOM_LEFT: 'room_left',
+  ROOM_MEMBER_REMOVED: 'room_member_removed',
+  ROOM_DISBANDED: 'room_disbanded',
+  ROOM_ROLE_CHANGED: 'room_role_changed',
   ROOM_UPDATED: 'room_updated',
+  ROOM_CHAT_MESSAGE: 'room_chat_message',
+  ROOM_THREAD_MESSAGE: 'room_thread_message',
   ROOM_TASK_CREATED: 'room_task_created',
   ROOM_TASK_ASSIGNED: 'room_task_assigned',
   TASK_COMPLETED: 'task_completed',
@@ -17,6 +24,7 @@ export const NOTIFICATION_TYPES = {
   ACHIEVEMENT_UNLOCKED: 'achievement_unlocked',
   STREAK_RISK: 'streak_risk',
   TASK_REMINDER: 'task_reminder',
+  RADAR_REMINDER: 'radar_reminder',
   SYSTEM: 'system',
 } as const;
 
@@ -25,10 +33,15 @@ export type NotificationPriority = 'low' | 'normal' | 'high';
 export type NotificationCategory = 'messages' | 'social' | 'rooms' | 'tasks' | 'achievements' | 'system';
 
 export interface NotificationDeepLink {
-  type: NotificationType;
+  type?: NotificationType;
   roomId?: string;
+  roomName?: string;
   taskId?: string;
+  taskTitle?: string;
+  nodeId?: string;
+  messageId?: string;
   friendId?: string;
+  senderId?: string;
   conversationId?: string;
 }
 

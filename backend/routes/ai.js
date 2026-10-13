@@ -25,6 +25,35 @@ function checkRateLimit(userId) {
     return true;
   }
 
+  function buildLocalTaskContext(timeZone, locale) {
+    const safeTimeZone = typeof timeZone === 'string' && timeZone.length <= 80 ? timeZone : 'UTC';
+    const safeLocale = typeof locale === 'string' && locale.length <= 35 ? locale : 'en';
+    const now = new Date();
+    let resolvedTimeZone = 'UTC';
+    let resolvedLocale = 'en';
+
+    try {
+      new Intl.DateTimeFormat(resolvedLocale, { timeZone: safeTimeZone }).format(now);
+      resolvedTimeZone = safeTimeZone;
+    } catch (_) {}
+
+    try {
+      new Intl.DateTimeFormat(safeLocale).format(now);
+      resolvedLocale = safeLocale;
+    } catch (_) {}
+
+    return {
+      currentTime: now.toISOString(),
+      currentDateTime: new Intl.DateTimeFormat(resolvedLocale, {
+        dateStyle: 'full',
+        timeStyle: 'short',
+        timeZone: resolvedTimeZone,
+      }).format(now),
+      locale: resolvedLocale,
+      timeZone: resolvedTimeZone,
+    };
+  }
+
   if (entry.count >= 20) return false;
 
   entry.count += 1;
@@ -45,8 +74,8 @@ router.post('/check-vagueness', protect, (req, res) => {
   try {
     const result = detectVagueness(taskTitle.trim());
     return res.json(result);
-  } catch (err) {
-    console.error('[AI] Vagueness check error:', err);
+  } catch {
+    console.error('[AI] Vagueness check failed');
     return res.status(500).json({ error: 'Failed to analyze task' });
   }
 });
@@ -63,6 +92,9 @@ router.post('/task-assist', protect, async (req, res) => {
     priority,
     clarifications = {},
     taskId,
+    dueDate,
+    localContext = {},
+    notesContext = '',
   } = req.body;
 
   if (!taskTitle || typeof taskTitle !== 'string') {
@@ -94,7 +126,7 @@ router.post('/task-assist', protect, async (req, res) => {
       // aiProfile field may not exist yet — that's fine
     }
 
-    console.log(`[AI] Generating note for user ${userId}: "${taskTitle}"`);
+    console.log('[AI] Generating task note');
 
     const note = await generateTaskNote({
       taskTitle: taskTitle.trim(),
@@ -102,6 +134,12 @@ router.post('/task-assist', protect, async (req, res) => {
       priority,
       clarifications,
       userProfile,
+      dueDate,
+      notesContext,
+      localContext: buildLocalTaskContext(
+        localContext.timeZone || req.user.timezone,
+        localContext.locale,
+      ),
     });
 
     // Optionally store the note against the task if taskId provided
@@ -118,7 +156,7 @@ router.post('/task-assist', protect, async (req, res) => {
 
     return res.json({ success: true, note });
   } catch (err) {
-    console.error('[AI] task-assist error:', err.message);
+    console.error('[AI] task-assist failed:', err.code || 'UNKNOWN');
 
     // Missing key / provider not configured
     // aiService throws err.code = 'NO_API_KEY'
@@ -177,7 +215,7 @@ router.post('/update-profile', protect, async (req, res) => {
 
     return res.json({ success: true });
   } catch (err) {
-    console.error('[AI] update-profile error:', err.message);
+    console.error('[AI] update-profile failed:', err.code || 'UNKNOWN');
     // Silently succeed even if DB update fails — not critical
     return res.json({ success: true });
   }
@@ -413,7 +451,7 @@ IMPORTANT: Only return valid JSON. No markdown. No extra text.`;
     return res.json({ success: true, reply, taskSuggestion });
 
   } catch (err) {
-    console.error('[AI] chat error:', err.message);
+    console.error('[AI] chat failed:', err.code || 'UNKNOWN');
 
     if (err.code === 'NO_API_KEY' || err.message?.includes('Missing GEMINI_API_KEY')) {
       return res.status(503).json({
@@ -439,4 +477,3 @@ IMPORTANT: Only return valid JSON. No markdown. No extra text.`;
 });
 
 module.exports = router;
-

@@ -247,7 +247,7 @@ export default function AIClarificationSheet({
           </ScrollView>
 
           {/* Actions */}
-          <View style={[styles.footer, { borderTopColor: colors.border, paddingBottom: insets.bottom }]}>
+          <View style={[styles.footer, { borderTopColor: colors.border, paddingBottom: Math.max(insets.bottom, 16) }]}>
             <TouchableOpacity
               style={[
                 styles.submitBtn,
@@ -289,7 +289,6 @@ const styles = StyleSheet.create({
     borderTopLeftRadius: 24,
     borderTopRightRadius: 24,
     maxHeight: SHEET_HEIGHT,
-    paddingBottom: Platform.OS === 'ios' ? 34 : 16,
   },
   handle: {
     width: 40,

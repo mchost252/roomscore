@@ -27,7 +27,7 @@ function MessageStatusIcon({ status, size = 12 }: MessageStatusProps) {
 
   // Per the plan's icon list:
   //   sending   🕐
-  //   sent      ✓✓ muted
+  //   sent      ✓ muted
   //   delivered ✓✓ muted
   //   seen      ✓✓ blue
   const renderIcon = () => {
@@ -35,6 +35,7 @@ function MessageStatusIcon({ status, size = 12 }: MessageStatusProps) {
       case 'sending':
         return <Text style={[styles.symbol, { color: muted, fontSize: size }]}>🕐</Text>;
       case 'sent':
+        return <Text style={[styles.symbol, { color: muted, fontSize: size }]}>✓</Text>;
       case 'delivered':
         return <Text style={[styles.symbol, { color: muted, fontSize: size }]}>✓✓</Text>;
       case 'read':

@@ -4,7 +4,6 @@
  * Same pattern as taskService: MMKV cache → SQLite persistence.
  */
 import AsyncStorage from '@react-native-async-storage/async-storage';
-import sqliteService from './sqliteService';
 import api from './api';
 
 export interface FocusSession {

@@ -2,7 +2,7 @@ import axios from 'axios';
 import cacheManager from './cache';
 
 // Production API URL
-const PRODUCTION_API_URL = 'https://roomscore-production.up.railway.app';
+const PRODUCTION_API_URL = 'https://krios.onrender.com';
 
 // Use environment variable if available, otherwise use production URL
 const getApiUrl = () => {

@@ -39,8 +39,11 @@ exports.protect = async (req, res, next) => {
           email: true,
           username: true,
           avatar: true,
-          timezone: true,
-          onboardingCompleted: true,
+           timezone: true,
+           city: true,
+           country: true,
+           countryCode: true,
+           onboardingCompleted: true,
           streak: true,
           longestStreak: true,
           totalTasksCompleted: true,
@@ -190,6 +193,17 @@ exports.isRoomAdmin = async (req, res, next) => {
     next(error);
   }
 };
+
+function getActiveRoomMemberIds(room, excludedUserId) {
+  const ids = new Set();
+  if (room?.ownerId && room.ownerId !== excludedUserId) ids.add(room.ownerId);
+  for (const member of room?.members || []) {
+    if (member.status === 'active' && member.userId !== excludedUserId) ids.add(member.userId);
+  }
+  return [...ids];
+}
+
+exports.getActiveRoomMemberIds = getActiveRoomMemberIds;
 
 // Check if user is room member
 exports.isRoomMember = async (req, res, next) => {

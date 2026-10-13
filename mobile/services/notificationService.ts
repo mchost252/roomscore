@@ -2,7 +2,7 @@ import * as Notifications from 'expo-notifications';
 import { Platform } from 'react-native';
 import Constants from 'expo-constants';
 import AsyncStorage from '@react-native-async-storage/async-storage';
-import { PersonalTask } from './taskService';
+import type { PersonalTask } from './taskService';
 import { getTaskStatus } from '../utils/taskStatusConfig';
 import api from './api';
 
@@ -38,6 +38,126 @@ export interface NotificationCounts {
   messages: number;
   friendRequests: number;
   rooms: number;
+}
+
+export interface NotificationDestination {
+  pathname: string;
+  params?: Record<string, string>;
+}
+
+export function resolveNotificationDestination(type?: string, data: Record<string, unknown> = {}): NotificationDestination | null {
+  const roomId = typeof data.roomId === 'string' ? data.roomId : undefined;
+  const taskId = typeof data.taskId === 'string' ? data.taskId : undefined;
+  const messageId = typeof data.messageId === 'string' ? data.messageId : undefined;
+  const friendId = typeof data.friendId === 'string'
+    ? data.friendId
+    : typeof data.senderId === 'string'
+      ? data.senderId
+      : typeof data.conversationId === 'string'
+        ? data.conversationId
+        : undefined;
+
+  if (type === 'achievement_unlocked') return { pathname: '/(home)/trophies' };
+  if (type === 'friend_request' || type === 'friend_request_accepted') return { pathname: '/(home)/more' };
+  if (type === 'room_join_rejected') return { pathname: '/(home)/more' };
+  if (type === 'room_member_removed' || type === 'room_disbanded') return { pathname: '/(home)/notifications' };
+  if (type === 'direct_message' || (type === 'reaction_received' && friendId)) {
+    return friendId ? { pathname: '/(home)/chat', params: { friendId } } : null;
+  }
+  if (roomId && taskId) {
+    return {
+      pathname: '/(home)/room-task-thread',
+      params: {
+        roomId,
+        taskId,
+        ...(typeof data.taskTitle === 'string' ? { taskTitle: data.taskTitle } : {}),
+      },
+    };
+  }
+  if (roomId && (messageId || type === 'room_chat_message')) {
+    return {
+      pathname: '/(home)/room-chat',
+      params: {
+        roomId,
+        ...(typeof data.roomName === 'string' ? { roomName: data.roomName } : {}),
+      },
+    };
+  }
+  if (type === 'room_invite') {
+    return { pathname: '/(home)/notifications' };
+  }
+  if (type === 'room_join_requested' && roomId) {
+    return { pathname: '/(home)/room-detail', params: { roomId, openRequests: '1' } };
+  }
+  if (roomId && type?.startsWith('room_')) return { pathname: '/(home)/room-detail', params: { roomId } };
+  if (roomId) return { pathname: '/(home)/room-detail', params: { roomId } };
+  if (taskId) return { pathname: '/(home)/task-thread', params: { taskId } };
+  if (friendId) return { pathname: '/(home)/chat', params: { friendId } };
+  return null;
+}
+
+/**
+ * Overdue reminder policy.
+ *
+ * Gaps widen as a task stays overdue, and the count is capped, so the
+ * escalation stops instead of nagging forever. After
+ * OVERDUE_SILENT_AFTER_DAYS a task gets one summary nudge and then goes quiet.
+ */
+const OVERDUE_REMINDER_GAPS = [
+  2 * 3_600_000,  // 2 hours after the due time
+  8 * 3_600_000,  // 8 hours
+  24 * 3_600_000, // next day
+];
+
+/** Past this, stop nudging and send at most one catch-up summary. */
+const OVERDUE_SILENT_AFTER_DAYS = 3;
+const OVERDUE_SUMMARY_HOUR = 9;
+
+const OVERDUE_TITLES = [
+  'Overdue since yesterday',
+  'Still waiting on you',
+  'One day overdue',
+  'Missed a while ago',
+];
+
+/** Local hours during which a reminder is never delivered. */
+const QUIET_HOURS_START = 22;
+const QUIET_HOURS_END = 8;
+
+/**
+ * Push a timestamp out of quiet hours.
+ *
+ * Returns null when the result would land more than a day later, which is the
+ * signal to skip the nudge entirely rather than deliver it days after the fact.
+ */
+function nextWakingHour(
+  at: number,
+  fixedHour?: number,
+  quietStart = QUIET_HOURS_START,
+  quietEnd = QUIET_HOURS_END,
+): number | null {
+  const date = new Date(at);
+  const hour = date.getHours();
+  const inQuietHours = quietStart > quietEnd
+    ? hour >= quietStart || hour < quietEnd
+    : hour >= quietStart && hour < quietEnd;
+
+  if (fixedHour !== undefined) {
+    if (hour === fixedHour) return at;
+    const target = new Date(at);
+    target.setHours(fixedHour, 0, 0, 0);
+    if (target.getTime() <= at) target.setDate(target.getDate() + 1);
+    return target.getTime();
+  }
+
+  if (!inQuietHours) return at;
+
+  const target = new Date(at);
+  target.setHours(quietEnd, 0, 0, 0);
+  if (target.getTime() <= at) target.setDate(target.getDate() + 1);
+  // Anything deferred past a full day is not worth delivering.
+  if (target.getTime() - at > 86_400_000) return null;
+  return target.getTime();
 }
 
 const DEFAULT_PREFERENCES: NotificationPreferences = {
@@ -127,16 +247,16 @@ class NotificationService {
     }
   }
 
-  async unregisterNativeDevice(token: string): Promise<void> {
+  async unregisterNativeDevice(token: string, options?: Record<string, unknown>): Promise<void> {
     if (Platform.OS === 'web' || !token) return;
-    await api.delete('/push/device', { data: { token } });
+    await api.delete('/push/device', { data: { token }, ...(options || {}) } as any);
   }
 
-  async unregisterCurrentNativeDevice(): Promise<void> {
+  async unregisterCurrentNativeDevice(options?: Record<string, unknown>): Promise<void> {
     const token = this.nativeToken || await AsyncStorage.getItem('krios.nativePushToken');
     if (!token) return;
     try {
-      await this.unregisterNativeDevice(token);
+      await this.unregisterNativeDevice(token, options);
     } finally {
       this.nativeToken = null;
       await AsyncStorage.removeItem('krios.nativePushToken');
@@ -266,50 +386,87 @@ class NotificationService {
   }
 
   /**
-   * Schedule reminders for overdue tasks
-   * Repeats every 2 hours until completed
+   * Schedule reminders for overdue tasks.
+   *
+   * Bounded by design. The previous version used a repeating TIME_INTERVAL
+   * trigger, which meant a task left overdue for a week fired ~84 times and
+   * dismissing a notification did nothing — the interval just fired again.
+   *
+   * Now each overdue task gets at most three one-shot nudges with widening
+   * gaps, and nothing after OVERDUE_SILENT_AFTER_DAYS. Someone returning to a
+   * task they missed last week gets a single summary instead of a pile of
+   * stale pings.
    */
   async scheduleDueReminders(tasks: PersonalTask[]) {
     if (Platform.OS === 'web' || !this.preferences.enabled) return;
 
-    const dueTasks = tasks.filter(t => 
+    const dueTasks = tasks.filter(t =>
       !t.isCompleted && getTaskStatus(t.dueDate ? new Date(t.dueDate) : null) === 'due'
     );
 
-    if (dueTasks.length === 0) return;
-
-    // Cancel existing due reminders - cancel each individually
+    // Cancel first, unconditionally, so a task that is no longer overdue (or is
+    // completed) loses its pending nudges even when dueTasks is empty.
     const scheduled = await Notifications.getAllScheduledNotificationsAsync();
     const dueReminderIds = scheduled
       .filter(n => n.identifier.startsWith('due-reminder-'))
       .map(n => n.identifier);
-    
-    // Cancel each notification individually
+
     for (const id of dueReminderIds) {
       try {
         await Notifications.cancelScheduledNotificationAsync(id);
       } catch {
         console.warn('Failed to cancel notification:', id);
       }
-
     }
 
-    // Schedule new reminders
+    if (dueTasks.length === 0) return;
+
+    const now = Date.now();
+    const firstGapMs = Math.max(15, this.preferences.dueReminderInterval) * 60 * 1000;
+
     for (const task of dueTasks) {
-      await Notifications.scheduleNotificationAsync({
-        content: {
-          title: '⚠️ Overdue Task',
-          body: task.title,
-          data: { type: 'due-reminder', taskId: task.id },
-        },
-        trigger: {
-          type: Notifications.SchedulableTriggerInputTypes.TIME_INTERVAL,
-          seconds: this.preferences.dueReminderInterval * 60,
-          repeats: true,
-        },
-        identifier: `due-reminder-${task.id}`,
+      const overdueSince = new Date(task.dueDate as string).getTime();
+      if (!Number.isFinite(overdueSince)) continue;
+
+      const overdueDays = Math.floor((now - overdueSince) / 86_400_000);
+
+      // Long-overdue: one summary nudge at most, and only during waking hours.
+      if (overdueDays >= OVERDUE_SILENT_AFTER_DAYS) {
+        const when = nextWakingHour(now, OVERDUE_SUMMARY_HOUR);
+        if (when === null) continue;
+        await this.scheduleDueNotification(task, when, 0);
+        continue;
+      }
+
+      // Widening gaps: soon after missing, then further apart as it ages.
+      // Gaps already in the past are skipped, so re-entering the app does not
+      // replay a backlog of missed nudges.
+      OVERDUE_REMINDER_GAPS.forEach((gapMs, index) => {
+        const dueAt = overdueSince + gapMs;
+        if (dueAt <= now) return;
+        void this.scheduleDueNotification(task, dueAt, index);
       });
     }
+  }
+
+  /** One-shot overdue nudge. `index` 0 is the gentlest, used for late tasks. */
+  private async scheduleDueNotification(task: PersonalTask, at: number, index: number) {
+    // Never wake someone at 3am for a task reminder.
+    const scheduled = nextWakingHour(at, QUIET_HOURS_START, QUIET_HOURS_END);
+    if (scheduled === null) return;
+
+    await Notifications.scheduleNotificationAsync({
+      content: {
+        title: OVERDUE_TITLES[index] ?? 'Overdue Task',
+        body: task.title,
+        data: { type: 'due-reminder', taskId: task.id },
+      },
+      trigger: {
+        type: Notifications.SchedulableTriggerInputTypes.DATE,
+        date: new Date(scheduled),
+      },
+      identifier: `due-reminder-${task.id}-${index}`,
+    });
   }
 
   async scheduleTaskAlarm(task: Pick<PersonalTask, 'id' | 'title' | 'dueDate' | 'taskType' | 'daysOfWeek' | 'allDay'>) {

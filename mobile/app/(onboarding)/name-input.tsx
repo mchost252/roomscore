@@ -1,372 +1,197 @@
-import React, { useState, useEffect, useCallback } from 'react';
-import {
-  View,
-  Text,
-  TextInput,
-  TouchableOpacity,
-  StyleSheet,
-  Keyboard,
-  KeyboardAvoidingView,
-  Platform,
-  Image,
-  ScrollView,
-} from 'react-native';
+import React, { useState, useCallback } from 'react';
+import { View, Text, StyleSheet, Keyboard } from 'react-native';
 import { useRouter } from 'expo-router';
 import AsyncStorage from '@react-native-async-storage/async-storage';
-import { LinearGradient } from 'expo-linear-gradient';
+import Animated, { FadeIn, FadeInDown } from 'react-native-reanimated';
 import { Ionicons } from '@expo/vector-icons';
-import Animated, {
-  useSharedValue,
-  useAnimatedStyle,
-  withTiming,
-  withDelay,
-  interpolateColor,
-  FadeIn,
-  Easing,
-} from 'react-native-reanimated';
+import OnboardingScreen from '../../components/brand/OnboardingScreen';
+import { Field, PrimaryButton } from '../../components/brand/EntryForm';
 import { colors } from '../../src/constants/theme';
+import { authHaptics } from '../../utils/haptics';
 
+/**
+ * Display size for the name preview.
+ *
+ * A name is the one piece of this screen's content that can be any length, so the
+ * type steps down rather than clipping or wrapping. Tracking tightens as the size
+ * grows, which is what keeps a large name from looking loose.
+ */
+function displaySize(len: number) {
+  if (len <= 8) return { fontSize: 46, letterSpacing: -1.8 };
+  if (len <= 14) return { fontSize: 36, letterSpacing: -1.2 };
+  if (len <= 22) return { fontSize: 28, letterSpacing: -0.8 };
+  return { fontSize: 23, letterSpacing: -0.4 };
+}
+
+/**
+ * NameInputScreen — the only onboarding screen with its own arrangement.
+ *
+ * Everywhere else in the flow shares the shell's single heading, but here the name
+ * itself is the subject, so the layout is built around it: the typed name is echoed
+ * at display scale directly under a quiet "Welcome to", with the field below it.
+ * Reading and answering the same screen in one glance is the point.
+ */
 export default function NameInputScreen() {
   const [name, setName] = useState('');
   const router = useRouter();
 
-  // Entrance animations (UI thread)
-  const logoScale = useSharedValue(0.5);
-  const logoOpacity = useSharedValue(0);
-  const contentOpacity = useSharedValue(0);
-  const contentSlide = useSharedValue(30);
-  // Interactive — border glow reacts to name input
-  const inputGlow = useSharedValue(0);
-
-  useEffect(() => {
-    // Staggered entrance: logo first, then content
-    logoOpacity.value = withDelay(200, withTiming(1, { duration: 600 }));
-    logoScale.value = withDelay(
-      200,
-      withTiming(1, {
-        duration: 500,
-        easing: Easing.out(Easing.cubic),
-      }),
-    );
-    contentOpacity.value = withDelay(500, withTiming(1, { duration: 700 }));
-    contentSlide.value = withDelay(
-      500,
-      withTiming(0, { duration: 600, easing: Easing.out(Easing.cubic) }),
-    );
-  }, []);
-
-  useEffect(() => {
-    inputGlow.value = withTiming(name.trim() ? 1 : 0, { duration: 250 });
-  }, [name]);
+  const trimmed = name.trim();
+  const canContinue = !!trimmed;
 
   const handleContinue = useCallback(async () => {
-    if (name.trim()) {
-      await AsyncStorage.setItem('userName', name.trim());
-      Keyboard.dismiss();
-      router.replace('/(onboarding)/landing');
-    }
-  }, [name, router]);
-
-  // --- Animated styles (all on UI thread) ---
-  const logoStyle = useAnimatedStyle(() => ({
-    opacity: logoOpacity.value,
-    transform: [{ scale: logoScale.value }],
-  }));
-
-  const contentStyle = useAnimatedStyle(() => ({
-    opacity: contentOpacity.value,
-    transform: [{ translateY: contentSlide.value }],
-  }));
-
-  const inputBorderStyle = useAnimatedStyle(() => ({
-    borderColor: interpolateColor(
-      inputGlow.value,
-      [0, 1],
-      [colors.borderLight, colors.primary],
-    ),
-  }));
+    if (!trimmed) return;
+    await AsyncStorage.setItem('userName', trimmed);
+    Keyboard.dismiss();
+    authHaptics.buttonPress();
+    router.replace('/(onboarding)/landing');
+  }, [trimmed, router]);
 
   return (
-    <View style={styles.container}>
-      <LinearGradient
-        colors={[colors.background, colors.backgroundSecondary, colors.background]}
-        style={StyleSheet.absoluteFill}
-      />
+    <OnboardingScreen
+      // Taller panel: the mark needs the room, and taking space from the body
+      // removes the dead band that sat between the input and the button.
+      panelRatio={0.42}
+      scrollable={false}
+      keyboardAware
+      footerStyle={styles.footer}
+      footer={
+        <PrimaryButton label="Continue" onPress={handleContinue} disabled={!canContinue} />
+      }
+    >
+      <View style={styles.body}>
+        <Text style={styles.eyebrow}>Welcome</Text>
 
-      {/* Ambient glow orbs */}
-      <View style={styles.orbContainer}>
-        <View style={[styles.orb, styles.orb1]} />
-        <View style={[styles.orb, styles.orb2]} />
-        <View style={[styles.orb, styles.orb3]} />
-      </View>
-
-      <KeyboardAvoidingView
-        behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
-        style={styles.keyboardView}
-      >
-        <ScrollView
-          contentContainerStyle={styles.scrollContent}
-          keyboardShouldPersistTaps="handled"
-        >
-          {/* Logo */}
-          <Animated.View style={[styles.logoSection, logoStyle]}>
-            <View style={styles.logoWrapper}>
-              <View style={styles.logoGlow} />
-              <Image
-                source={require('../../assets/krios-logo.png')}
-                style={styles.logo}
-                resizeMode="contain"
-              />
-            </View>
-            <Text style={styles.appName}>Krios</Text>
-            <Text style={styles.tagline}>Your Orbit Companion</Text>
-          </Animated.View>
-
-          {/* Input section */}
-          <Animated.View style={[styles.inputSection, contentStyle]}>
-            <Text style={styles.greeting}>Let's get acquainted</Text>
-            <Text style={styles.subGreeting}>What should I call you?</Text>
-
-            <Animated.View style={[styles.inputWrapper, inputBorderStyle]}>
-              <TextInput
-                style={[
-                  styles.input,
-                  { outlineStyle: 'none', borderWidth: 0 } as any,
-                ]}
-                placeholder="your name"
-                placeholderTextColor={colors.textHint}
-                value={name}
-                onChangeText={setName}
-                autoCapitalize="words"
-                autoCorrect={false}
-                autoFocus
-                returnKeyType="done"
-                onSubmitEditing={handleContinue}
-              />
-              {name.trim() ? (
-                <TouchableOpacity
-                  onPress={() => setName('')}
-                  style={styles.clearButton}
-                >
-                  <Ionicons name="close-circle" size={20} color={colors.textMuted} />
-                </TouchableOpacity>
-              ) : null}
-            </Animated.View>
-
-            {/* Live greeting */}
-            {name.trim() ? (
-              <Animated.View entering={FadeIn.duration(300)} style={styles.nameHint}>
-                <Text style={styles.nameHintText}>
-                  Nice to meet you,{' '}
-                  <Text style={styles.nameHighlight}>{name.trim()}</Text>
-                </Text>
-              </Animated.View>
-            ) : null}
-
-            {/* Continue */}
-            <TouchableOpacity
-              onPress={handleContinue}
-              disabled={!name.trim()}
-              activeOpacity={0.8}
-              style={styles.continueButton}
-            >
-              <LinearGradient
-                colors={
-                  name.trim()
-                    ? [colors.primary, colors.secondary]
-                    : ['rgba(99,102,241,0.2)', 'rgba(139,92,246,0.2)']
-                }
-                start={{ x: 0, y: 0 }}
-                end={{ x: 1, y: 1 }}
-                style={[
-                  styles.continueGradient,
-                  !name.trim() && styles.continueDisabled,
-                ]}
+        {/* Fixed height whether or not a name is typed, so nothing shifts on the
+            first keypress. */}
+        <View style={styles.preview}>
+          {canContinue ? (
+            <Animated.View entering={FadeIn.duration(280)}>
+              <Text
+                numberOfLines={1}
+                style={[styles.name, displaySize(trimmed.length)]}
+                accessibilityLabel={`Nice to meet you, ${trimmed}`}
               >
-                <Text
-                  style={[
-                    styles.continueText,
-                    !name.trim() && styles.continueTextDisabled,
-                  ]}
-                >
-                  Continue
-                </Text>
-                {name.trim() ? (
-                  <Ionicons name="arrow-forward" size={18} color="#fff" />
-                ) : null}
-              </LinearGradient>
-            </TouchableOpacity>
-          </Animated.View>
+                {trimmed}
+              </Text>
+            </Animated.View>
+          ) : (
+            <Text style={[styles.name, styles.nameEmpty, displaySize(9)]}>Your name</Text>
+          )}
+        </View>
 
-          {/* Footer */}
-          <View style={styles.footer}>
-            <Text style={styles.footerText}>
-              By continuing, you agree to our Terms & Privacy
-            </Text>
-          </View>
-        </ScrollView>
-      </KeyboardAvoidingView>
-    </View>
+        <Text style={styles.blurb}>
+          This is the name others see when you join a room.
+        </Text>
+
+        <View style={styles.divider}>
+          <View style={styles.rule} />
+          <View style={styles.rule} />
+        </View>
+
+        <Field
+          value={name}
+          onChangeText={setName}
+          placeholder="your name"
+          icon="person-outline"
+          autoCapitalize="words"
+          returnKeyType="done"
+          onSubmitEditing={handleContinue}
+          glow={canContinue}
+          rightSlot={
+            canContinue ? (
+              <Text
+                onPress={() => setName('')}
+                accessibilityRole="button"
+                style={styles.clear}
+              >
+                Clear
+              </Text>
+            ) : undefined
+          }
+        />
+
+        <View style={styles.greet}>
+          {canContinue ? (
+            <Animated.View entering={FadeInDown.duration(260)} style={styles.greetRow}>
+              <Ionicons name="checkmark-circle" size={17} color={colors.successLight} />
+              <Text style={styles.greetText}>Nice to meet you</Text>
+            </Animated.View>
+          ) : null}
+        </View>
+      </View>
+    </OnboardingScreen>
   );
 }
 
 const styles = StyleSheet.create({
-  container: {
-    flex: 1,
-    backgroundColor: colors.background,
-  },
-  orbContainer: {
-    ...StyleSheet.absoluteFillObject,
-    overflow: 'hidden',
-  },
-  orb: {
-    position: 'absolute',
-    borderRadius: 100,
-    opacity: 0.15,
-  },
-  orb1: {
-    width: 300,
-    height: 300,
-    backgroundColor: colors.primary,
-    top: -100,
-    right: -50,
-  },
-  orb2: {
-    width: 200,
-    height: 200,
-    backgroundColor: colors.secondary,
-    bottom: 100,
-    left: -30,
-  },
-  orb3: {
-    width: 150,
-    height: 150,
-    backgroundColor: '#a855f7',
-    top: '40%',
-    right: -20,
-  },
-  keyboardView: {
-    flex: 1,
-  },
-  scrollContent: {
+  body: {
     flexGrow: 1,
-    justifyContent: 'space-between',
-    paddingHorizontal: 32,
-    paddingTop: 80,
-    paddingBottom: 40,
+    justifyContent: 'center',
   },
-  logoSection: {
-    alignItems: 'center',
+  footer: {
+    paddingTop: 18,
   },
-  logoWrapper: {
-    position: 'relative',
-    marginBottom: 24,
-  },
-  logoGlow: {
-    position: 'absolute',
-    width: 120,
-    height: 120,
-    borderRadius: 60,
-    backgroundColor: 'rgba(99, 102, 241, 0.2)',
-    top: -10,
-    left: -10,
-  },
-  logo: {
-    width: 100,
-    height: 100,
-  },
-  appName: {
-    fontSize: 36,
-    fontWeight: '700',
-    color: colors.textPrimary,
-    letterSpacing: 1,
-  },
-  tagline: {
-    fontSize: 14,
-    color: colors.textMuted,
-    marginTop: 8,
-    letterSpacing: 2,
-    textTransform: 'uppercase',
-  },
-  inputSection: {
-    alignItems: 'center',
-  },
-  greeting: {
-    fontSize: 24,
-    fontWeight: '600',
-    color: colors.textPrimary,
+  // Quiet, letterspaced and small: it introduces the name rather than competing
+  // with it.
+  eyebrow: {
+    color: 'rgba(255,255,255,0.45)',
+    fontSize: 17,
+    fontWeight: '500',
+    letterSpacing: 3.5,
     textAlign: 'center',
-    marginBottom: 8,
   },
-  subGreeting: {
-    fontSize: 15,
-    color: colors.textSecondary,
+  preview: {
+    height: 66,
+    justifyContent: 'center',
+  },
+  name: {
+    color: '#ffffff',
+    fontWeight: '800',
     textAlign: 'center',
-    marginBottom: 32,
+    // Keeps a long single-word name inside the screen instead of wrapping mid-word.
+    paddingHorizontal: 8,
   },
-  inputWrapper: {
-    width: '100%',
-    backgroundColor: colors.surface,
-    borderRadius: 16,
-    borderWidth: 1.5,
-    paddingHorizontal: 20,
-    paddingVertical: 4,
+  nameEmpty: {
+    color: 'rgba(255,255,255,0.18)',
+  },
+  blurb: {
+    color: 'rgba(255,255,255,0.5)',
+    fontSize: 14.5,
+    lineHeight: 21,
+    textAlign: 'center',
+    paddingHorizontal: 12,
+  },
+  divider: {
     flexDirection: 'row',
     alignItems: 'center',
+    gap: 14,
+    marginTop: 16,
     marginBottom: 16,
   },
-  input: {
+  rule: {
     flex: 1,
-    fontSize: 18,
-    color: colors.textPrimary,
-    paddingVertical: 16,
-    letterSpacing: 1,
+    height: 1,
+    backgroundColor: 'rgba(255,255,255,0.08)',
   },
-  clearButton: {
-    padding: 4,
-  },
-  nameHint: {
-    marginBottom: 20,
-  },
-  nameHintText: {
-    fontSize: 14,
-    color: colors.textSecondary,
-  },
-  nameHighlight: {
-    color: colors.primary,
+  clear: {
+    color: 'rgba(255,255,255,0.34)',
+    fontSize: 12.5,
     fontWeight: '600',
   },
-  continueButton: {
-    width: '100%',
-    borderRadius: 16,
-    overflow: 'hidden',
-    marginTop: 8,
+  greet: {
+    // Reserves height so the layout does not jump when the greeting appears.
+    height: 24,
+    justifyContent: 'center',
   },
-  continueGradient: {
+  greetRow: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
-    paddingVertical: 18,
-    gap: 10,
+    gap: 8,
   },
-  continueDisabled: {
-    opacity: 0.5,
-  },
-  continueText: {
-    fontSize: 16,
+  greetText: {
+    color: colors.successLight,
+    fontSize: 14,
     fontWeight: '600',
-    color: colors.textPrimary,
-  },
-  continueTextDisabled: {
-    color: colors.textSecondary,
-  },
-  footer: {
-    alignItems: 'center',
-    marginTop: 20,
-  },
-  footerText: {
-    fontSize: 12,
-    color: colors.textHint,
-    textAlign: 'center',
   },
 });

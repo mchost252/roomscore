@@ -10,6 +10,7 @@ import {
 import { Ionicons } from '@expo/vector-icons';
 import Animated, { FadeIn, SlideInDown, SlideOutDown } from 'react-native-reanimated';
 import { BlurView } from 'expo-blur';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useTacticalCommander, getMessageText } from '../../hooks/ai/useTacticalCommander';
 import { useTheme } from '../../context/ThemeContext';
 import { UIMessage } from '@ai-sdk/react';
@@ -24,6 +25,7 @@ interface ScoutInterfaceProps {
 
 export const ScoutInterface: React.FC<ScoutInterfaceProps> = ({ visible, onClose, roomId, userId, taskId }) => {
   const { isDark } = useTheme();
+  const insets = useSafeAreaInsets();
   const scrollRef = useRef<ScrollView>(null);
   
   const {
@@ -53,7 +55,7 @@ export const ScoutInterface: React.FC<ScoutInterfaceProps> = ({ visible, onClose
       
       <KeyboardAvoidingView 
         behavior={Platform.OS === 'ios' ? 'padding' : 'height'} 
-        style={s.container}
+        style={[s.container, { paddingBottom: Math.max(insets.bottom + 20, 20) }]}
       >
         <View style={s.header}>
           <View style={s.statusRow}>

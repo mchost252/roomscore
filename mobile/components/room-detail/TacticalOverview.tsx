@@ -13,7 +13,7 @@ interface TacticalOverviewProps {
     sync: number;       // Participation %
     total: number;      // Total tasks
     points: number;     // Total points pot
-    squadOnline: number; // Members online
+    membersOnline: number; // Members currently online
   };
 }
 
@@ -68,8 +68,8 @@ export const TacticalOverview: React.FC<TacticalOverviewProps> = ({ visible, sta
           isDark={isDark} 
         />
         <StatBox 
-          label="SQUAD_RDY" 
-          value={`${stats.squadOnline} LIVE`} 
+          label="ONLINE" 
+          value={`${stats.membersOnline} LIVE`} 
           icon="radio-outline" 
           color="#22c55e" 
           isDark={isDark} 

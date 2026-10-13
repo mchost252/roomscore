@@ -5,9 +5,10 @@
  *     theme tokens throughout, premium visual hierarchy.
  */
 import React from 'react';
-import { View, Text, StyleSheet, Modal, TouchableOpacity, ScrollView, Platform } from 'react-native';
+import { View, Text, StyleSheet, Modal, TouchableOpacity, ScrollView } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import Animated, { FadeIn, FadeOut, SlideInDown, SlideOutDown } from 'react-native-reanimated';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useTheme } from '../../context/ThemeContext';
 import { Task } from '../../types/room';
 
@@ -20,6 +21,7 @@ interface MissionBriefModalProps {
 
 export default function MissionBriefModal({ visible, task, onClose, onAcceptMission }: MissionBriefModalProps) {
   const { colors, isDark } = useTheme();
+  const insets = useSafeAreaInsets();
 
   if (!task) return null;
 
@@ -35,7 +37,10 @@ export default function MissionBriefModal({ visible, task, onClose, onAcceptMiss
         <TouchableOpacity style={StyleSheet.absoluteFillObject} activeOpacity={1} onPress={onClose} />
 
         <Animated.View
-          style={[styles.sheet, { backgroundColor: sheetBg }]}
+          style={[styles.sheet, {
+            backgroundColor: sheetBg,
+            paddingBottom: Math.max(insets.bottom, 16),
+          }]}
           entering={SlideInDown.duration(250)}
           exiting={SlideOutDown}
         >
@@ -127,7 +132,6 @@ const styles = StyleSheet.create({
     borderTopLeftRadius: 24,
     borderTopRightRadius: 24,
     maxHeight: '85%',
-    paddingBottom: Platform.OS === 'ios' ? 34 : 24,
     shadowColor: '#000',
     shadowOffset: { width: 0, height: -4 },
     shadowOpacity: 0.15,

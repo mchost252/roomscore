@@ -23,12 +23,16 @@ interface RoomOnboardingModalProps {
   onSkip?: () => void;
 }
 
+// Four steps, not five. The old "Focus" step was three generic rows of advice
+// ("start small", "use the thread", "build your own pace") that asked for a
+// Continue tap without changing anything — it read as filler between the two
+// steps that actually do something. The useful part of it now lives in the
+// missions step, where the reader is already making a choice.
 const STEPS = [
-  { label: 'Welcome', icon: 'sparkles-outline' as const },
-  { label: 'People', icon: 'people-outline' as const },
-  { label: 'Focus', icon: 'compass-outline' as const },
-  { label: 'Missions', icon: 'checkmark-done-outline' as const },
-  { label: 'Ready', icon: 'flag-outline' as const },
+  { label: 'Welcome' },
+  { label: 'People' },
+  { label: 'Missions' },
+  { label: 'Ready' },
 ];
 
 export default function RoomOnboardingModal({
@@ -105,19 +109,18 @@ export default function RoomOnboardingModal({
             <View style={[styles.progress, { backgroundColor: colors.primary, width: `${((step + 1) / STEPS.length) * 100}%` }]} />
           </View>
 
-          <View style={styles.stepper}>
+          {/* Plain text step names instead of a row of circled icons. The bar
+              above already conveys position; the icons repeated it visually and
+              made the header the busiest part of the card. */}
+          <View style={styles.stepNames}>
             {STEPS.map((item, index) => (
-              <View key={item.label} style={styles.stepItem}>
-                <View style={[
-                  styles.stepDot,
-                  { backgroundColor: index <= step ? colors.primary : panelBg, borderColor: index <= step ? colors.primary : border },
-                ]}>
-                  <Ionicons name={item.icon} size={13} color={index <= step ? '#fff' : muted} />
-                </View>
-                <Text style={[styles.stepLabel, { color: index === step ? colors.text : muted }]} numberOfLines={1}>
-                  {item.label}
-                </Text>
-              </View>
+              <Text
+                key={item.label}
+                style={[styles.stepName, { color: index === step ? colors.primary : muted }]}
+                numberOfLines={1}
+              >
+                {item.label}
+              </Text>
             ))}
           </View>
 
@@ -187,33 +190,10 @@ export default function RoomOnboardingModal({
 
             {step === 2 && (
               <View>
-                <Text style={[styles.eyebrow, { color: colors.primary }]}>CHOOSE YOUR APPROACH</Text>
-                <Text style={[styles.title, { color: colors.text }]}>Start small. Stay consistent.</Text>
-                <Text style={[styles.description, { color: muted }]}>
-                  You can join missions now or look around first. There is no pressure to select everything.
-                </Text>
-                {[
-                  ['flash-outline', 'Pick one clear win', 'A focused start makes progress easier to see.'],
-                  ['chatbubble-ellipses-outline', 'Use the room thread', 'Share context, encouragement, or proof when you need it.'],
-                  ['time-outline', 'Build your own pace', 'Daily, custom, and one-time missions fit different routines.'],
-                ].map(([icon, heading, detail]) => (
-                  <View key={heading} style={[styles.infoRow, { backgroundColor: panelBg, borderColor: border }]}>
-                    <Ionicons name={icon as keyof typeof Ionicons.glyphMap} size={22} color={colors.primary} />
-                    <View style={styles.memberText}>
-                      <Text style={[styles.memberName, { color: colors.text }]}>{heading}</Text>
-                      <Text style={[styles.memberMeta, { color: muted }]}>{detail}</Text>
-                    </View>
-                  </View>
-                ))}
-              </View>
-            )}
-
-            {step === 3 && (
-              <View>
-                <Text style={[styles.eyebrow, { color: colors.primary }]}>RECOMMENDED START</Text>
+                <Text style={[styles.eyebrow, { color: colors.primary }]}>PICK YOUR START</Text>
                 <Text style={[styles.title, { color: colors.text }]}>Which missions are yours?</Text>
                 <Text style={[styles.description, { color: muted }]}>
-                  Select any missions you want to work on. You can change this later.
+                  Start small and stay consistent. Pick anything you want to work on — you can change this later, join more, or just watch for now.
                 </Text>
                 {tasks.length === 0 ? (
                   <View style={[styles.empty, { backgroundColor: panelBg }]}>
@@ -242,14 +222,16 @@ export default function RoomOnboardingModal({
               </View>
             )}
 
-            {step === 4 && (
+            {step === 3 && (
               <View style={styles.ready}>
                 <View style={[styles.readyIcon, { backgroundColor: `${colors.primary}22` }]}>
-                  <Ionicons name="checkmark" size={46} color={colors.primary} />
+                  <Ionicons name="checkmark" size={40} color={colors.primary} />
                 </View>
                 <Text style={[styles.title, { color: colors.text, textAlign: 'center' }]}>You are ready.</Text>
                 <Text style={[styles.description, { color: muted, textAlign: 'center' }]}>
-                  {selectedCount > 0 ? `You selected ${selectedCount} ${selectedCount === 1 ? 'mission' : 'missions'} to start with.` : 'You are entering as a spectator for now.'}
+                  {selectedCount > 0
+                    ? `You picked ${selectedCount} ${selectedCount === 1 ? 'mission' : 'missions'} to start with.`
+                    : 'You are entering to watch for now. You can join missions whenever you like.'}
                 </Text>
               </View>
             )}
@@ -291,10 +273,8 @@ const styles = StyleSheet.create({
   stepCount: { fontSize: 12, fontWeight: '700', letterSpacing: 0.4 },
   progressTrack: { height: 4, borderRadius: 2, marginHorizontal: 22, marginTop: 12, overflow: 'hidden' },
   progress: { height: '100%', borderRadius: 2 },
-  stepper: { flexDirection: 'row', justifyContent: 'space-between', paddingHorizontal: 20, paddingTop: 16, paddingBottom: 8 },
-  stepItem: { alignItems: 'center', width: '19%' },
-  stepDot: { width: 28, height: 28, borderRadius: 14, borderWidth: 1, alignItems: 'center', justifyContent: 'center' },
-  stepLabel: { fontSize: 9, fontWeight: '700', marginTop: 5 },
+  stepNames: { flexDirection: 'row', justifyContent: 'space-between', paddingHorizontal: 20, paddingTop: 12, paddingBottom: 4 },
+  stepName: { fontSize: 10.5, fontWeight: '700', letterSpacing: 0.3, width: '22%' },
   body: { paddingHorizontal: 22 },
   bodyContent: { paddingTop: 12, paddingBottom: 14 },
   heroIcon: { width: 76, height: 76, borderRadius: 24, alignItems: 'center', justifyContent: 'center', marginBottom: 20 },
@@ -314,12 +294,11 @@ const styles = StyleSheet.create({
   memberName: { fontSize: 14, fontWeight: '700' },
   memberMeta: { fontSize: 12, lineHeight: 18, marginTop: 2 },
   moreText: { fontSize: 12, textAlign: 'center', marginTop: 5 },
-  infoRow: { flexDirection: 'row', alignItems: 'center', borderRadius: 15, borderWidth: 1, padding: 14, gap: 12, marginBottom: 9 },
-  taskRow: { flexDirection: 'row', alignItems: 'center', borderRadius: 15, borderWidth: 1, padding: 14, gap: 12, marginBottom: 9 },
+    taskRow: { flexDirection: 'row', alignItems: 'center', borderRadius: 15, borderWidth: 1, padding: 14, gap: 12, marginBottom: 9 },
   checkbox: { width: 23, height: 23, borderRadius: 7, borderWidth: 1.5, alignItems: 'center', justifyContent: 'center' },
   empty: { padding: 24, borderRadius: 15, alignItems: 'center', gap: 10 },
   ready: { alignItems: 'center', paddingVertical: 24 },
-  readyIcon: { width: 94, height: 94, borderRadius: 47, alignItems: 'center', justifyContent: 'center', marginBottom: 22 },
+  readyIcon: { width: 78, height: 78, borderRadius: 39, alignItems: 'center', justifyContent: 'center', marginBottom: 18 },
   footer: { flexDirection: 'row', gap: 10, paddingHorizontal: 22, paddingTop: 14 },
   backButton: { minHeight: 50, paddingHorizontal: 16, borderRadius: 14, borderWidth: 1, flexDirection: 'row', alignItems: 'center', gap: 6 },
   backText: { fontSize: 14, fontWeight: '700' },

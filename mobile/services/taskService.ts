@@ -2,18 +2,23 @@ import api from './api';
 import sqliteService from './sqliteService';
 import { roomStorage } from '../db/roomDb';
 import { Task, TaskCompletion } from '../types/room';
-import * as FileSystem from 'expo-file-system';
-import { Platform } from 'react-native';
 import realtimeEvents from './realtimeEvents';
 import { uploadImage as uploadToCloudinary } from './cloudinaryService';
+import taskCompletionHistory, { localDateKey } from './taskCompletionHistory';
 
 const PERSONAL_TASKS_CACHE_KEY = 'krios_personal_tasks_cache';
+const PERSONAL_TASKS_OWNER_KEY = 'krios_personal_tasks_owner';
+
+function dateKey(date: Date): string {
+  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
+}
 
 export type PersonalTask = Task & {
   dueDate?: Date | string;
   priority?: 'low' | 'medium' | 'high' | 'urgent';
   bucket?: string;
   isCompleted?: boolean;
+  completedAt?: string;
   daysOfWeek?: number[];
   allDay?: boolean;
 };
@@ -64,6 +69,7 @@ function mapTask(raw: any): Task {
     isActive: raw.isActive !== false,
     hasThread: raw.hasThread ?? false,
     isCompleted: !!raw.isCompleted,
+    completedAt: raw.completedAt,
     isJoined: !!raw.isJoined,
     status: raw.status,
     createdAt: raw.createdAt || new Date().toISOString(),
@@ -80,6 +86,8 @@ class TaskService {
    */
   private personalTasks: PersonalTask[] = [];
   private dbReady = false;
+  private personalSync = new Map<string, Promise<unknown>>();
+  private currentUserId: string | null = null;
 
   constructor() {
     // HYDRATE INSTANTLY (0ms)
@@ -101,6 +109,30 @@ class TaskService {
     realtimeEvents.on('personal_task:deleted', (data) => {
       if (data?.taskId) this.removeRemotePersonalTask(data.taskId).catch(() => {});
     });
+  }
+
+  async setOwner(userId: string): Promise<void> {
+    const previousOwner = roomStorage.getString(PERSONAL_TASKS_OWNER_KEY);
+    if (this.currentUserId === userId && previousOwner === userId) return;
+    if (previousOwner && previousOwner !== userId) {
+      this.personalTasks = [];
+      this.updateCache();
+      await sqliteService.initialize();
+      await sqliteService.deleteAllPersonalTasks();
+      this.dbReady = false;
+    }
+    this.currentUserId = userId;
+    roomStorage.set(PERSONAL_TASKS_OWNER_KEY, userId);
+  }
+
+  private enqueuePersonalSync<T>(taskId: string, operation: () => Promise<T>): Promise<T> {
+    const previous = this.personalSync.get(taskId) || Promise.resolve();
+    const current = previous.catch(() => undefined).then(operation);
+    this.personalSync.set(taskId, current);
+    current.finally(() => {
+      if (this.personalSync.get(taskId) === current) this.personalSync.delete(taskId);
+    }).catch(() => {});
+    return current;
   }
 
   /** Sync MMKV cache with current in-memory state */
@@ -134,6 +166,7 @@ class TaskService {
       points: row.points ?? 10,
       isActive: row.is_active !== 0,
       isCompleted: row.is_completed === 1,
+      completedAt: row.completed_at || undefined,
       createdAt: row.created_at,
       completions: [],
       bucket: row.bucket || undefined,
@@ -154,6 +187,7 @@ class TaskService {
       points: raw.points ?? 10,
       isActive: raw.isActive !== false,
       isCompleted: !!raw.isCompleted,
+      completedAt: raw.completedAt || undefined,
       createdAt: raw.createdAt || new Date().toISOString(),
       completions: [],
       bucket: raw.bucket || undefined,
@@ -171,6 +205,11 @@ class TaskService {
   private async applyRemotePersonalTask(raw: any): Promise<void> {
     const task = this.mapRemotePersonalTask(raw);
     if (!task.id) return;
+    // A completion made on another device still counts for that day locally,
+    // otherwise navigating back to that date would show it as missed.
+    if (task.isCompleted && task.completedAt) {
+      taskCompletionHistory.mark(task.id, localDateKey(new Date(task.completedAt)));
+    }
     const index = this.personalTasks.findIndex(t => t.id === task.id);
     if (index >= 0) {
       this.personalTasks[index] = { ...this.personalTasks[index], ...task };
@@ -188,6 +227,7 @@ class TaskService {
       points: task.points,
       isActive: task.isActive,
       isCompleted: task.isCompleted,
+      completedAt: task.completedAt,
       dueDate: typeof task.dueDate === 'string' ? task.dueDate : undefined,
       daysOfWeek: task.daysOfWeek,
       allDay: task.allDay,
@@ -206,6 +246,7 @@ class TaskService {
 
   async createPersonalTask(data: {
     title: string;
+    description?: string;
     bucket?: string;
     priority?: string;
     dueDate?: string;
@@ -217,7 +258,7 @@ class TaskService {
       id: `p_${Date.now()}_${Math.random().toString(36).slice(2, 9)}`,
       roomId: 'local',
       title: data.title,
-      description: '',
+      description: data.description || '',
       taskType: data.taskType || 'daily',
       points: 10,
       isActive: true,
@@ -245,6 +286,7 @@ class TaskService {
       points: task.points,
       isActive: task.isActive,
       isCompleted: task.isCompleted,
+      completedAt: task.completedAt,
       dueDate: typeof task.dueDate === 'string' ? task.dueDate : undefined,
       priority: task.priority,
       bucket: task.bucket,
@@ -252,7 +294,22 @@ class TaskService {
       daysOfWeek: task.daysOfWeek,
       allDay: task.allDay,
     });
-    
+
+    realtimeEvents.emit('tasks:changed', { source: 'local:create', taskId: task.id });
+    this.enqueuePersonalSync(task.id, () => api.post('/personal-tasks', {
+      id: task.id,
+      title: task.title,
+      description: task.description,
+      taskType: task.taskType,
+      dueDate: task.dueDate,
+      daysOfWeek: task.daysOfWeek,
+      allDay: task.allDay,
+      priority: task.priority,
+      bucket: task.bucket,
+    })).catch(error => {
+      console.warn('[taskService] Personal task create sync failed:', error?.message || error);
+    });
+
     return task;
   }
 
@@ -262,24 +319,48 @@ class TaskService {
   ): Promise<PersonalTask | null> {
     const i = this.personalTasks.findIndex((t) => t.id === taskId);
     if (i < 0) return null;
-    
-    const updated = { ...this.personalTasks[i], ...patch };
+
+    const normalizedPatch = { ...patch };
+    if (patch.isCompleted === true) {
+      normalizedPatch.completedAt = new Date().toISOString();
+      taskCompletionHistory.mark(taskId);
+    }
+    if (patch.isCompleted === false) {
+      normalizedPatch.completedAt = undefined;
+      taskCompletionHistory.unmark(taskId);
+    }
+
+    const updated = { ...this.personalTasks[i], ...normalizedPatch };
     this.personalTasks[i] = updated;
-    
-    // Update cache IMMEDIATELY (0ms)
     this.updateCache();
 
-    // Persist patch to SQLite in background
     await this.ensureDb();
-    await sqliteService.updatePersonalTask(taskId, patch);
-    // Notify listeners (home screen) immediately — previously this only
-    // refreshed when a server round-trip event arrived much later.
+    await sqliteService.updatePersonalTask(taskId, normalizedPatch);
+
+    const { isCompleted } = normalizedPatch;
+    const metadataPatch = { ...normalizedPatch };
+    delete metadataPatch.isCompleted;
+    delete metadataPatch.completedAt;
+    this.enqueuePersonalSync(taskId, async () => {
+      if (Object.keys(metadataPatch).length > 0) {
+        await api.put(`/personal-tasks/${taskId}`, metadataPatch);
+      }
+      if (isCompleted === true) {
+        await api.post(`/personal-tasks/${taskId}/complete`, {});
+      } else if (isCompleted === false) {
+        await api.post(`/personal-tasks/${taskId}/uncomplete`, {});
+      }
+    }).catch(error => {
+      console.warn('[taskService] Personal task update sync failed:', error?.message || error);
+    });
+
     realtimeEvents.emit('tasks:changed', { source: 'local:update', taskId });
     return updated;
   }
 
   async deletePersonalTask(taskId: string): Promise<void> {
     this.personalTasks = this.personalTasks.filter((t) => t.id !== taskId);
+    taskCompletionHistory.remove(taskId);
     
     // Update cache IMMEDIATELY (0ms)
     this.updateCache();
@@ -287,6 +368,9 @@ class TaskService {
     // Remove from SQLite in background
     await this.ensureDb();
     await sqliteService.deletePersonalTask(taskId);
+    this.enqueuePersonalSync(taskId, () => api.delete(`/personal-tasks/${taskId}`)).catch(error => {
+      console.warn('[taskService] Personal task delete sync failed:', error?.message || error);
+    });
     realtimeEvents.emit('tasks:changed', { source: 'local:delete', taskId });
   }
 
@@ -294,6 +378,29 @@ class TaskService {
     const res = await api.get(`/rooms/${roomId}/tasks`);
     const list = res.data?.tasks || [];
     return list.map(mapTask);
+  }
+
+  async getTasksForDate(roomId: string, date: Date, userId?: string): Promise<Task[]> {
+    const key = dateKey(date);
+    const res = await api.get(`/rooms/${roomId}/tasks/calendar`, {
+      params: { startDate: key, endDate: key },
+    });
+    const tasks = res.data?.tasksByDate?.[key] || [];
+    return tasks.map((raw: any) => {
+      const completion = userId
+        ? raw.completions?.find((item: any) => item.userId === userId)
+        : raw.completions?.[0];
+      const assignment = userId
+        ? raw.assignments?.find((item: any) => item.userId === userId)
+        : raw.assignments?.find((item: any) => item.status === 'accepted');
+      return mapTask({
+        ...raw,
+        isJoined: assignment?.status === 'accepted',
+        status: assignment?.status || 'spectator',
+        isCompleted: Boolean(completion),
+        completedAt: completion?.completedAt,
+      });
+    });
   }
 
   async createTask(
@@ -304,7 +411,11 @@ class TaskService {
       points?: number;
       taskType?: string;
       daysOfWeek?: number[];
+      dueDate?: string;
       hasThread?: boolean;
+      allDay?: boolean;
+      priority?: string;
+      bucket?: string;
     }
   ): Promise<Task> {
     const res = await api.post(`/rooms/${roomId}/tasks`, taskData);
@@ -314,13 +425,14 @@ class TaskService {
   async completeTask(roomId: string, taskId: string): Promise<TaskCompletion> {
     const res = await api.post(`/rooms/${roomId}/tasks/${taskId}/complete`, {});
     const c = res.data.completion || res.data;
-    return {
+    const completion = {
       id: c._id || c.id,
       taskId: c.taskId || taskId,
       userId: c.userId,
       completedAt: c.completedAt,
       user: c.user ? { username: c.user.username } : undefined,
     };
+    return completion;
   }
 
   async uncompleteTask(roomId: string, taskId: string): Promise<void> {
@@ -358,6 +470,15 @@ class TaskService {
   async updateRoomTaskNode(roomId: string, taskId: string, nodeId: string, data: { content?: string; status?: string; vouch?: boolean }): Promise<any> {
     const res = await api.put(`/rooms/${roomId}/tasks/${taskId}/nodes/${nodeId}`, data);
     return res.data?.node;
+  }
+
+  async deleteRoomTaskNode(
+    roomId: string,
+    taskId: string,
+    nodeId: string,
+    scope: 'me' | 'everyone',
+  ): Promise<void> {
+    await api.delete(`/rooms/${roomId}/tasks/${taskId}/nodes/${nodeId}`, { params: { scope } });
   }
 
   /**
@@ -399,6 +520,42 @@ class TaskService {
       content: type === 'PROOF' ? (content || 'Completed the mission.') : (content || ''),
       clientReferenceId,
     });
+  }
+
+  async syncPersonalTasksFromServer(): Promise<void> {
+    try {
+      const response = await api.get('/personal-tasks', { timeout: 5000 });
+      const remoteTasks = Array.isArray(response.data?.tasks) ? response.data.tasks : [];
+      await this.ensureDb();
+      remoteTasks.forEach((raw: any) => {
+        const task = this.mapRemotePersonalTask(raw);
+        if (!task.id) return;
+        const index = this.personalTasks.findIndex(item => item.id === task.id);
+        if (index >= 0) this.personalTasks[index] = { ...this.personalTasks[index], ...task };
+        else this.personalTasks = [task, ...this.personalTasks];
+        sqliteService.savePersonalTask({
+          id: task.id,
+          title: task.title,
+          description: task.description,
+          taskType: task.taskType,
+          roomId: task.roomId,
+          points: task.points,
+          isActive: task.isActive,
+          isCompleted: task.isCompleted,
+          completedAt: task.completedAt,
+          dueDate: typeof task.dueDate === 'string' ? task.dueDate : undefined,
+          daysOfWeek: task.daysOfWeek,
+          allDay: task.allDay,
+          priority: task.priority,
+          bucket: task.bucket,
+          createdAt: task.createdAt,
+        }).catch(error => console.warn('[taskService] Remote task cache failed:', error));
+      });
+      this.updateCache();
+      realtimeEvents.emit('tasks:changed', { source: 'server:sync' });
+    } catch (error) {
+      console.warn('[taskService] Personal task sync unavailable:', error);
+    }
   }
 
   async getLocalTasks(): Promise<PersonalTask[]> {

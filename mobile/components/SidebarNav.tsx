@@ -1,4 +1,4 @@
-import React, { useState, useCallback, useRef } from 'react';
+import React, { useState, useCallback, useRef, useEffect } from 'react';
 import { View, Text, Image, StyleSheet, Pressable, TouchableOpacity, Dimensions } from 'react-native';
 import Animated, {
   useSharedValue, useAnimatedStyle, withSpring, withTiming,
@@ -11,6 +11,8 @@ import messageService from '../services/messageService';
 import { MORE_ROUTE, MORE_TAB_INDEX } from '../constants/homeTabs';
 import notificationService, { NotificationCounts } from '../services/notificationService';
 import syncEngine from '../services/syncEngine';
+import realtimeEvents from '../services/realtimeEvents';
+import roomActivityService from '../services/roomActivityService';
 
 const { height: SH } = Dimensions.get('window');
 const ITEM_H  = 48;
@@ -19,7 +21,7 @@ const OPEN_W  = 68;
 const LABEL_W = 220;
 const NAV_ITEMS = [
   { icon: 'home',                label: 'Home',     route: '/(home)',          active: ['/', '/(home)', '/(home)/index', '/index'] },
-  { icon: 'briefcase-outline',   label: 'Rooms',    route: '/(home)/rooms',    active: ['/(home)/rooms', '/rooms'] },
+  { icon: 'planet-outline',      label: 'Rooms',    route: '/(home)/rooms',    active: ['/(home)/rooms', '/rooms'] },
   { icon: 'chatbubbles-outline', label: 'Messages', route: '/(home)/messages', active: ['/(home)/messages', '/messages'] },
   // More replaces the old Profile entry, matching the bottom tab bar so the two
   // navigation styles stay interchangeable.
@@ -52,6 +54,7 @@ export default React.memo(function SidebarNav({ activeTabIndex, onAIPress, onAdd
   const [open, setOpen] = useState(false);
   const [labeled, setLabeled] = useState(false);
   const [unreadCount, setUnreadCount] = useState(0);
+  const [hasRoomActivity, setHasRoomActivity] = useState(false);
   const [notificationCounts, setNotificationCounts] = useState<NotificationCounts>(notificationService.getUnreadCounts());
 
   // Sync refs and state
@@ -87,6 +90,36 @@ export default React.memo(function SidebarNav({ activeTabIndex, onAIPress, onAdd
       unsubscribeCounts();
     };
   }, [refreshUnread]);
+
+  useEffect(() => {
+    const unsubscribe = roomActivityService.subscribeNavigation(setHasRoomActivity);
+    return unsubscribe;
+  }, []);
+
+  useEffect(() => {
+    if (pathname.includes('/rooms')) roomActivityService.acknowledgeNavigation();
+  }, [pathname]);
+
+  useEffect(() => {
+    const eventNames = ['task:completed', 'task:uncompleted', 'task:updated', 'chat:message', 'thread:message'];
+    const markIfRoomEvent = (payload: any) => {
+      const message = payload?.message;
+      const roomId = payload?.roomId
+        || payload?.room?.id
+        || payload?.room?._id
+        || payload?.task?.roomId
+        || payload?.thread?.roomId
+        || message?.roomId
+        || message?.room?.id
+        || message?.room?._id;
+      if (roomId && !pathname.includes('/rooms')) setHasRoomActivity(true);
+    };
+    const unsubs = eventNames.flatMap(eventName => [
+      syncEngine.on(eventName, markIfRoomEvent),
+      realtimeEvents.on(eventName, markIfRoomEvent),
+    ]);
+    return () => unsubs.forEach(unsubscribe => unsubscribe());
+  }, [pathname]);
 
   // Shared values
   const pillW   = useSharedValue(K_SIZE);
@@ -262,6 +295,9 @@ export default React.memo(function SidebarNav({ activeTabIndex, onAIPress, onAdd
                 ]}>
                   <View>
                     <Ionicons name={item.icon as any} size={19} color={iColor} />
+                    {item.label === 'Rooms' && hasRoomActivity && (
+                      <View style={styles.activityDot} />
+                    )}
                     {item.label === 'Messages' && Math.max(unreadCount, notificationCounts.messages) > 0 && (
                       <View style={styles.unreadBadge}>
                         <Text style={styles.unreadText}>{Math.max(unreadCount, notificationCounts.messages) > 99 ? '99+' : Math.max(unreadCount, notificationCounts.messages)}</Text>
@@ -370,6 +406,17 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
     paddingHorizontal: 4,
+    borderWidth: 1.5,
+    borderColor: '#1e1e2e',
+  },
+  activityDot: {
+    position: 'absolute',
+    top: -3,
+    right: -5,
+    width: 8,
+    height: 8,
+    borderRadius: 4,
+    backgroundColor: '#06b6d4',
     borderWidth: 1.5,
     borderColor: '#1e1e2e',
   },

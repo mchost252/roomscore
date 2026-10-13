@@ -12,9 +12,10 @@ import {
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { LinearGradient } from 'expo-linear-gradient';
-import * as Haptics from 'expo-haptics';
+import * as Haptics from '../../utils/haptics';
 import { useTheme } from '../../context/ThemeContext';
 import { useToast } from '../../context/ToastContext';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { RoomMember, Task } from '../../types/room';
 import RoomService, { PendingMember } from '../../services/roomService';
 
@@ -29,6 +30,10 @@ interface MemberHUDModalProps {
   members: RoomMember[];
   tasks: Task[];
   isOwner: boolean;
+  canManageRequests?: boolean;
+  membersCanInvite?: boolean;
+  canInviteFriends?: boolean;
+  onAddFriends?: () => void;
   ownerId?: string;
   roomId?: string;
   currentUserId?: string;
@@ -50,6 +55,10 @@ export default function MemberHUDModal({
   members,
   tasks,
   isOwner,
+  canManageRequests = isOwner,
+  membersCanInvite = false,
+  canInviteFriends = false,
+  onAddFriends,
   ownerId,
   roomId,
   currentUserId,
@@ -58,9 +67,10 @@ export default function MemberHUDModal({
   onPromoteMember,
 }: MemberHUDModalProps) {
   const { isDark, colors } = useTheme();
+  const insets = useSafeAreaInsets();
   const { showToast } = useToast();
 
-  // ── Pending members state (owner only) ──────────────────────────────────
+  // ── Pending members state (owner/admin) ─────────────────────────────────
   const [pendingMembers, setPendingMembers] = useState<PendingMember[]>([]);
   const [pendingLoading, setPendingLoading] = useState(false);
   const [actionLoading, setActionLoading] = useState<string | null>(null);
@@ -123,7 +133,7 @@ export default function MemberHUDModal({
 
   // Fetch pending members when modal opens (owner only)
   useEffect(() => {
-    if (visible && isOwner && roomId) {
+    if (visible && canManageRequests && roomId) {
       setActiveTab(initialTab);
       fetchPending();
     }
@@ -131,7 +141,7 @@ export default function MemberHUDModal({
       setActiveTab('members');
       closeActionSheet();
     }
-  }, [visible, isOwner, roomId, initialTab]);
+  }, [visible, canManageRequests, roomId, initialTab]);
 
   const fetchPending = useCallback(async () => {
     if (!roomId) return;
@@ -254,7 +264,7 @@ export default function MemberHUDModal({
       />
 
       {/* Bottom Sheet */}
-      <View style={[styles.sheet, { backgroundColor: sheetBg }]}>
+      <View style={[styles.sheet, { backgroundColor: sheetBg, paddingBottom: Math.max(insets.bottom, 16) }]}>
         {/* Handle bar */}
         <View style={styles.handleBar}>
           <View style={[styles.handle, { backgroundColor: isDark ? 'rgba(255,255,255,0.15)' : 'rgba(0,0,0,0.12)' }]} />
@@ -263,7 +273,7 @@ export default function MemberHUDModal({
         {/* ── Header ─────────────────────────────────────────────────────── */}
         <View style={styles.header}>
           <View>
-            <Text style={[styles.title, { color: colors.text }]}>Squad</Text>
+            <Text style={[styles.title, { color: colors.text }]}>Members</Text>
             <Text style={[styles.subtitle, { color: colors.textTertiary }]}>
               {members.length} member{members.length !== 1 ? 's' : ''}
             </Text>
@@ -277,7 +287,7 @@ export default function MemberHUDModal({
         </View>
 
         {/* ── Tabs (owner sees both, members just see the list) ──────────── */}
-        {isOwner && roomId && (
+        {canManageRequests && roomId && (
           <View style={[styles.tabBar, { borderBottomColor: colors.borderColor }]}>
             <TouchableOpacity
               onPress={() => setActiveTab('members')}
@@ -342,7 +352,50 @@ export default function MemberHUDModal({
                MEMBERS LEADERBOARD
                ═══════════════════════════════════════════════════════════════ */
             <>
-              {rankedMembers.map((m) => {
+                 <View
+                   style={{
+                     flexDirection: 'row',
+                     alignItems: 'center',
+                     gap: 8,
+                     paddingHorizontal: 12,
+                     paddingVertical: 10,
+                     marginBottom: 10,
+                     borderRadius: 12,
+                     backgroundColor: cardBg,
+                   }}
+                 >
+                   <Ionicons
+                     name={membersCanInvite ? 'person-add-outline' : 'shield-checkmark-outline'}
+                     size={16}
+                     color={membersCanInvite ? colors.primary : colors.textTertiary}
+                   />
+                   <Text style={{ flex: 1, color: colors.textSecondary, fontSize: 12, lineHeight: 17 }}>
+                     {membersCanInvite
+                       ? 'Members can add their accepted friends to this room.'
+                       : 'Only the owner and admins can add friends to this room.'}
+                   </Text>
+                   {canInviteFriends && onAddFriends && (
+                     <TouchableOpacity
+                       onPress={onAddFriends}
+                       style={{
+                         minHeight: 44,
+                         flexDirection: 'row',
+                         alignItems: 'center',
+                         justifyContent: 'center',
+                         gap: 6,
+                         paddingHorizontal: 10,
+                         borderRadius: 10,
+                         backgroundColor: colors.primary,
+                       }}
+                       accessibilityRole="button"
+                       accessibilityLabel="Add friends to this room"
+                     >
+                       <Ionicons name="person-add-outline" size={15} color="#fff" />
+                       <Text style={{ color: '#fff', fontSize: 12, fontWeight: '700' }}>Add</Text>
+                     </TouchableOpacity>
+                   )}
+                 </View>
+                 {rankedMembers.map((m) => {
                 const rankColor = getRankColor(m.rank);
                 const rankIcon = getRankIcon(m.rank);
                 const memberIsOwner = isMemberOwner(m);

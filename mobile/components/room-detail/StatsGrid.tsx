@@ -1,9 +1,9 @@
 /**
- * StatsGrid — "THE COMMAND DECK" (Side B of AbsoluteHeader)
+ * StatsGrid â€” "THE COMMAND DECK" (Side B of AbsoluteHeader)
  *
  * 2x2 grid of Control Widgets.
  *   Widget 1 (Identity):  Room Code + Copy icon
- *   Widget 2 (Squad):     Member count + Manage button
+ *   Widget 2 (Members):   Member count + Manage button
  *   Widget 3 (Retention): 5-day chat retention visual indicator
  *   Widget 4 (Privacy):   Public/Private toggle switch
  *
@@ -98,15 +98,15 @@ const StatsGrid: React.FC<StatsGridProps> = ({
         </View>
       </Widget>
 
-      {/* Widget 2: Squad */}
+      {/* Widget 2: Members */}
       <Widget onPress={onManageMembers} colors={colors}>
         <View style={styles.widgetHeader}>
           <Ionicons name="people-outline" size={13} color={colors.secondary} />
-          <Text style={[styles.widgetLabel, { color: colors.textSecondary }]}>SQUAD</Text>
+          <Text style={[styles.widgetLabel, { color: colors.textSecondary }]}>MEMBERS</Text>
         </View>
-        <View style={styles.squadRow}>
-          <Text style={[styles.squadCount, { color: colors.text }]}>{members.length}</Text>
-          <Text style={[styles.squadSuffix, { color: colors.textSecondary }]}>
+        <View style={styles.memberRow}>
+          <Text style={[styles.memberCount, { color: colors.text }]}>{members.length}</Text>
+          <Text style={[styles.memberSuffix, { color: colors.textSecondary }]}>
             {members.length === 1 ? 'member' : 'members'}
           </Text>
         </View>
@@ -194,17 +194,17 @@ const styles = StyleSheet.create({
     letterSpacing: 0.8,
     flex: 1,
   },
-  squadRow: {
+  memberRow: {
     flexDirection: 'row',
     alignItems: 'baseline',
     gap: 4,
   },
-  squadCount: {
+  memberCount: {
     fontSize: 18,
     fontWeight: '800',
     letterSpacing: -0.5,
   },
-  squadSuffix: {
+  memberSuffix: {
     fontSize: 11,
     fontWeight: '500',
   },

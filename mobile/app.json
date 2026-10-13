@@ -4,14 +4,14 @@
     "slug": "roomscore-mobile",
     "version": "1.0.0",
     "orientation": "portrait",
-    "icon": "./assets/krios new logo with no background.png",
+    "icon": "./assets/icon.png",
     "userInterfaceStyle": "automatic",
     "scheme": "krios",
     "newArchEnabled": true,
     "splash": {
-      "image": "./assets/krios new logo with no background.png",
+      "image": "./assets/splash-icon.png",
       "resizeMode": "contain",
-      "backgroundColor": "#4c1d95"
+      "backgroundColor": "#080810"
     },
     "ios": {
       "supportsTablet": true,
@@ -23,7 +23,7 @@
     "android": {
       "adaptiveIcon": {
         "foregroundImage": "./assets/krios-mark.png",
-        "backgroundColor": "#4c1d95",
+        "backgroundColor": "#1a0b2e",
         "monochromeImage": "./assets/monochrome-icon.png"
       },
       "edgeToEdgeEnabled": true,

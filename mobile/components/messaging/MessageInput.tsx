@@ -50,6 +50,8 @@ export type ComposerTone = 'default' | 'room';
 
 interface MessageInputProps {
   onSend: (text: string) => void;
+  onStop?: () => void;
+  isBusy?: boolean;
   onTyping?: (isTyping: boolean) => void;
   onPlusPress?: () => void;
   replyTo?: ReplyPreview | null;
@@ -70,6 +72,7 @@ const ROOM_ACCENT_LIGHT = '#a78bfa';
 
 export default function MessageInput({
   onSend, onTyping, onPlusPress,
+  onStop, isBusy = false,
   replyTo, onCancelReply, disabled, placeholder = 'Message...',
   value: externalValue, onChangeText: externalOnChangeText,
   onFocus,
@@ -115,6 +118,16 @@ export default function MessageInput({
     return () => { if (typingTimeoutRef.current) clearTimeout(typingTimeoutRef.current); };
   }, []);
 
+  // Android can dismiss the IME with Back while keeping the TextInput focused.
+  // A focused field then ignores the next tap, so explicitly release focus when
+  // the keyboard closes and let the next tap request it normally.
+  useEffect(() => {
+    const subscription = Keyboard.addListener('keyboardDidHide', () => {
+      inputRef.current?.blur();
+    });
+    return () => subscription.remove();
+  }, []);
+
   const handleBlur = useCallback(() => {
     if (typingRef.current) {
       typingRef.current = false;
@@ -122,12 +135,6 @@ export default function MessageInput({
     }
     onBlur?.();
   }, [onBlur, onTyping]);
-
-  useEffect(() => {
-    if (Platform.OS !== 'android') return;
-    const subscription = Keyboard.addListener('keyboardDidHide', () => inputRef.current?.blur());
-    return () => subscription.remove();
-  }, []);
 
   const handleChangeText = useCallback((val: string) => {
     setText(val);
@@ -266,14 +273,14 @@ export default function MessageInput({
         </View>
 
         <TouchableOpacity
-          onPress={handleSend}
+          onPress={isBusy ? onStop : handleSend}
           activeOpacity={0.8}
-          disabled={disabled || !hasText}
+          disabled={isBusy ? !onStop : disabled || !hasText}
           style={[styles.sendBtn, { backgroundColor: accent, shadowColor: accent }]}
           hitSlop={{ top: 6, bottom: 6, left: 6, right: 6 }}
         >
           <Animated.View style={[styles.actionIcon, sendIconStyle]}>
-            <Ionicons name="arrow-up" size={20} color="#fff" />
+            <Ionicons name={isBusy ? 'stop' : 'arrow-up'} size={isBusy ? 16 : 20} color="#fff" />
           </Animated.View>
         </TouchableOpacity>
       </View>
@@ -292,10 +299,13 @@ export default function MessageInput({
 const styles = StyleSheet.create({
   container: {
     paddingHorizontal: 12,
-    paddingBottom: Platform.OS === 'ios' ? 4 : 8,
+    paddingBottom: 6,
     paddingTop: 4,
-    borderTopWidth: StyleSheet.hairlineWidth,
-    borderTopColor: 'rgba(127,127,160,0.18)',
+    borderRadius: 26,
+    backgroundColor: 'transparent',
+    borderWidth: 0,
+    marginHorizontal: 8,
+    marginBottom: 0,
   },
   replyBar: {
     marginBottom: 4,

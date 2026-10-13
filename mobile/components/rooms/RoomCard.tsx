@@ -1,9 +1,10 @@
-import React, { useState } from 'react';
+import React from 'react';
 import { View, Text, StyleSheet, Pressable, TouchableOpacity, Dimensions } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { LinearGradient } from 'expo-linear-gradient';
 import { Image } from 'expo-image';
-import * as Haptics from 'expo-haptics';
+import * as Haptics from '../../utils/haptics';
+import Animated, { FadeInDown } from 'react-native-reanimated';
 import { RoomDetail } from '../../types/room';
 
 const { width: W } = Dimensions.get('window');
@@ -93,22 +94,27 @@ interface RoomCardProps {
   onPress: (room: RoomDetail) => void;
   onLongPress: (room: RoomDetail) => void;
   onJoin?: (room: RoomDetail) => void;
+  activityVersion?: number;
 }
 
 export const RoomCard: React.FC<RoomCardProps> = ({
-  room, isDark, user, isMember = false, index = 0, onPress, onLongPress, onJoin,
+  room, isDark, user, isMember = false, index = 0, onPress, onLongPress, onJoin, activityVersion,
 }) => {
   const isOwner = room.ownerId === user?.id;
+  const isAdmin = !isOwner && room.userRole === 'admin';
   const memberCount = room.members?.length || (room as any).memberCount || 0;
   const maxMembers = room.maxMembers || 20;
   const isPremiumRoom = room.isPremium === true;
   const activeOps = room.tasks?.length || 0;
+  const hasNewActivity = Boolean(
+    activityVersion
+    || (room as any).hasUnreadActivity
+    || room.tasks?.some(task => task.hasUnreadMessages),
+  );
   const daysLeft = getDaysLeft(room.endDate);
-  const [backdropError, setBackdropError] = useState(false);
-
   // Guard: only use coverImage if it's a valid HTTP URL (Cloudinary or other)
   // Prevents rendering of binary/base64 strings from old data
-  const hasBackdrop = !backdropError && room.coverImage && (
+  const hasBackdrop = room.coverImage && (
     room.coverImage.startsWith('https://') ||
     room.coverImage.startsWith('http://')
   );
@@ -142,12 +148,14 @@ export const RoomCard: React.FC<RoomCardProps> = ({
       >
         {/* ── Backdrop Image ── */}
         <Image
-          source={hasBackdrop ? { uri: room.coverImage! } : DEFAULT_BACKDROP}
+          source={hasBackdrop ? { uri: room.coverImage!, cacheKey: `${room.id}:${room.coverImage}` } : DEFAULT_BACKDROP}
+          // FlashList recycles card views between tabs. Keep the image identity
+          // stable, and do not force the default artwork as an intermediate frame.
+          recyclingKey={`${room.id}:${room.coverImage || 'default'}`}
           style={st.backdrop}
           resizeMode="cover"
-          onError={() => setBackdropError(true)}
           cachePolicy="memory-disk"
-          transition={200}
+          transition={0}
         />
 
         {/* ── Dark Overlay ── */}
@@ -161,28 +169,32 @@ export const RoomCard: React.FC<RoomCardProps> = ({
 
         {/* ── Content ── */}
         <View style={st.content}>
+          {hasNewActivity && <View style={st.activityIndicator} />}
           {/* Top Row: Avatar + Name + Menu */}
           <View style={st.topRow}>
             <RoomAvatar name={room.name} size={64} isDark={isDark} imageUri={room.roomDp} />
 
             <View style={st.nameArea}>
-              <Text style={st.roomName} numberOfLines={1}>{room.name}</Text>
+              <View style={st.roomNameRow}>
+                <Text style={st.roomName} numberOfLines={1}>{room.name}</Text>
+                {hasNewActivity && (
+                  <Animated.View entering={FadeInDown.duration(220)} style={st.activityBadge}>
+                    <View style={st.activityBadgeDot} />
+                    <Text style={st.activityBadgeText}>NEW</Text>
+                  </Animated.View>
+                )}
+              </View>
               <View style={st.badgesRow}>
-                {isOwner && (
+                {(isOwner || isAdmin) && (
                   <View style={[st.badge, { backgroundColor: 'rgba(99,102,241,0.2)', borderColor: 'rgba(99,102,241,0.35)' }]}>
-                    <Ionicons name="shield-checkmark" size={10} color={primary} />
-                    <Text style={[st.badgeText, { color: primary }]}>OWNER</Text>
+                    <Text style={[st.badgeText, { color: primary }]}>{isOwner ? 'OWNER' : 'ADMIN'}</Text>
                   </View>
                 )}
                 <View style={[st.badge, {
                   backgroundColor: room.isPublic ? 'rgba(255,255,255,0.08)' : 'rgba(139,92,246,0.12)',
                   borderColor: room.isPublic ? 'rgba(255,255,255,0.12)' : 'rgba(139,92,246,0.25)',
                 }]}>
-                  <Ionicons
-                    name={room.isPublic ? 'globe' : 'lock-closed'}
-                    size={10}
-                    color={room.isPublic ? 'rgba(255,255,255,0.6)' : accent}
-                  />
+                  {!room.isPublic && <Ionicons name="lock-closed" size={10} color={accent} />}
                   <Text style={[st.badgeText, { color: room.isPublic ? 'rgba(255,255,255,0.6)' : accent }]}>
                     {room.isPublic ? 'Public' : 'Private'}
                   </Text>
@@ -305,11 +317,52 @@ const st = StyleSheet.create({
     flex: 1,
     gap: 6,
   },
+  roomNameRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 7,
+  },
   roomName: {
     color: '#ffffff',
     fontSize: 18,
     fontWeight: '800',
     letterSpacing: -0.3,
+    flexShrink: 1,
+  },
+  activityBadge: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    paddingHorizontal: 6,
+    paddingVertical: 3,
+    borderRadius: 10,
+    backgroundColor: 'rgba(34,211,238,0.16)',
+    borderWidth: 1,
+    borderColor: 'rgba(34,211,238,0.48)',
+  },
+  activityIndicator: {
+    position: 'absolute',
+    top: 8,
+    right: 8,
+    width: 10,
+    height: 10,
+    borderRadius: 5,
+    backgroundColor: '#22d3ee',
+    borderWidth: 2,
+    borderColor: 'rgba(5,5,16,0.85)',
+    zIndex: 3,
+  },
+  activityBadgeDot: {
+    width: 5,
+    height: 5,
+    borderRadius: 3,
+    backgroundColor: '#22d3ee',
+  },
+  activityBadgeText: {
+    color: '#67e8f9',
+    fontSize: 8,
+    fontWeight: '900',
+    letterSpacing: 0.8,
   },
   roomBio: {
     color: 'rgba(255,255,255,0.7)',
@@ -398,5 +451,3 @@ const st = StyleSheet.create({
     letterSpacing: 0.3,
   },
 });
-
-

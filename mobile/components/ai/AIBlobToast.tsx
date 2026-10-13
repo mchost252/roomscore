@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Platform, StyleSheet, Text, TouchableOpacity, View } from 'react-native';
+import { Image, Platform, StyleSheet, Text, TouchableOpacity, View } from 'react-native';
 import Animated, {
   useSharedValue,
   useAnimatedStyle,
@@ -41,6 +41,9 @@ export default function AIBlobToast({
       opacity.value = withTiming(1, { duration: 220 });
       translateY.value = withSpring(0, { damping: 18, stiffness: 220 });
       scale.value = withSpring(1, { damping: 18, stiffness: 240 });
+      // Auto-dismiss after 8 seconds as safety net
+      const timer = setTimeout(() => onClose(), 8000);
+      return () => clearTimeout(timer);
     } else {
       opacity.value = withTiming(0, { duration: 180 }, (finished) => {
         if (finished) runOnJS(setShouldRender)(false);
@@ -91,7 +94,7 @@ export default function AIBlobToast({
               end={{ x: 1, y: 1 }}
               style={styles.markGradient}
             >
-              <Ionicons name="sparkles" size={13} color="#fff" />
+              <Image source={require('../../assets/krios-logo.png')} style={{ width: 13, height: 13 }} resizeMode="contain" />
             </LinearGradient>
           </View>
           
@@ -131,6 +134,7 @@ const styles = StyleSheet.create({
     left: 16,
     right: 16,
     zIndex: 1000,
+    elevation: 999,
     alignItems: 'center',
   },
   blur: {

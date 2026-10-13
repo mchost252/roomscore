@@ -99,3 +99,87 @@ Notes for tests:
 - Physical device walkthrough: golden path completed without red screens, broken layouts, or keyboard pushing composer off
 - Settings/Profile/MessageInput contain no dead "Coming soon" controls
 - No `.bak*`/`test.tsx`-style stale files under `mobile/app`
+![alt text](file_000000009a5871f4888c1bd0dca842f4.png)
+
+---
+
+## Current progress checkpoint — 2026-09-18
+
+This checkpoint captures implementation work completed since the original plan
+was written. Where the earlier phases describe these items as pending, use this
+section as the current status.
+
+### Completed implementation
+
+- Shared keyboard-aware composer and keyboard/safe-area handling across the main
+  chat surfaces; Android navigation-bar clearance and light-mode status bar
+  corrections.
+- AI chat empty-state image/animation and smaller scroll-to-latest control.
+- Room activity indicators for room cards, room chat, and task threads. Activity
+  state is account-scoped, persisted, and cleared separately by activity type.
+- Task-thread sender bubble layout fixes, subtle/single reaction-picker behavior,
+  and realtime room role update handling.
+- Bottom-safe-area handling for room-detail modals.
+- Celebration queue/host groundwork and removal of the duplicate oversized
+  celebration banner.
+- Offline UX improvements: offline banner, reconnect toast, best-effort local
+  logout, faster offline read failure for cache-backed screens, explicit
+  online-only cover-photo guidance, and optimistic room-chat messages.
+- Home dashboard room tasks are collapsed by default, labelled with their room,
+  filtered to active/non-spectator membership and their scheduled occurrence,
+  and route to room detail when selected.
+- Login streak now advances on successful login using the user's timezone;
+  task-completion streak date comparisons were changed to local calendar days.
+- Home refreshes the profile on focus, includes qualifying room tasks in the
+  selected-day plan, and has dismissible streak/trophy celebration surfaces.
+
+### Verified gates
+
+- `npm --prefix mobile run type-check -- --pretty false` — passing after the
+  latest Home room-task filtering changes.
+- `npm --prefix mobile run lint` — exits successfully; existing lint warnings
+  remain.
+- `node --check backend/routes/auth.js` and
+  `node --check backend/routes/tasks.js` — passing.
+- `npm --prefix backend test -- --runInBand` — passing, 13 tests across the
+  current notification/catalog suite.
+
+### Current manual test focus
+
+Physical-device verification is still needed for:
+
+1. Two-account room unread state: room card, navigation indicator, chat preview,
+   task-thread badge, correct independent clearing, and persistence across app
+   restart/account switch.
+2. Offline transitions: banner appears/disappears, “back online” toast, screen
+   navigation while offline, local logout, optimistic room-chat/thread messages,
+   queued synchronization after reconnect, and cover-photo online-only warning.
+3. Streaks: login on consecutive local calendar days, same-day repeated login,
+   timezone boundary behavior, and update displayed on Home without stale cached
+   profile data.
+4. Home daily plan: personal and room tasks on selected dates; daily/custom/
+   one-time schedule rules; only active joined room tasks; room names visible;
+   collapsed default and correct navigation.
+5. Streak/trophy celebrations: appear only on an actual increase/unlock, outside
+   tap and dismiss controls work, and trophy action opens the trophy screen.
+6. Chat composer, sender-side thread text clipping, and safe areas on Android.
+
+### Current priorities
+
+1. Finish the physical-device manual verification above and fix any reproduced
+   regressions.
+2. Audit `ai-agent/` tool registration and confirm AI actions use authoritative
+   user/task/room data with validated personal-task create/edit operations.
+3. Expand backend tests beyond notification/catalog coverage to auth, rooms,
+   tasks, streaks, and task threads.
+4. Harden offline mutation queue persistence and present per-action sync/failure
+   status. Current API retry queue is process-memory scoped and does not yet
+   guarantee queued writes survive process termination.
+5. After a safe snapshot, remove only confirmed dead code and stale backups;
+   preserve migration and recovery scripts unless their retention is decided.
+
+### Scope note
+
+No claim of device verification is made by the automated checks. The repository
+contains many unrelated modified and untracked files; preserve those changes
+and avoid broad cleanup or commits without explicit authorization.

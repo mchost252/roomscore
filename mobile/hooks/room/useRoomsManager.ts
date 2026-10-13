@@ -1,6 +1,6 @@
-import { useState, useCallback, useEffect, useMemo } from 'react';
+import { useState, useCallback, useEffect, useMemo, useRef } from 'react';
 import { useRouter } from 'expo-router';
-import * as Haptics from 'expo-haptics';
+import * as Haptics from '../../utils/haptics';
 import api from '../../services/api';
 import { RoomDetail } from '../../types/room';
 import { useRoomsInstant } from './useRoomsInstant';
@@ -26,21 +26,51 @@ export function useRoomsManager() {
   const [joinCode, setJoinCode] = useState('');
   const [joiningRoom, setJoiningRoom] = useState(false);
   const [createRoomModalVisible, setCreateRoomModalVisible] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [success, setSuccess] = useState<string | null>(null);
+  const [error, setErrorRaw] = useState<string | null>(null);
+  const [success, setSuccessRaw] = useState<string | null>(null);
+
+  // Toasts self-dismiss. Screens used to pair some setError calls with their own
+  // setTimeout and miss others, which left toasts stuck on screen forever, so
+  // the timer lives here instead of at each call site.
+  const errorTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const successTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const clearTimers = useCallback(() => {
+    if (errorTimer.current) { clearTimeout(errorTimer.current); errorTimer.current = null; }
+    if (successTimer.current) { clearTimeout(successTimer.current); successTimer.current = null; }
+  }, []);
+
+  useEffect(() => clearTimers, [clearTimers]);
+
+  const setError = useCallback((message: string | null) => {
+    if (errorTimer.current) clearTimeout(errorTimer.current);
+    setErrorRaw(message);
+    if (message) {
+      errorTimer.current = setTimeout(() => {
+        setErrorRaw(null);
+        errorTimer.current = null;
+      }, 4000);
+    }
+  }, []);
+
+  const setSuccess = useCallback((message: string | null) => {
+    if (successTimer.current) clearTimeout(successTimer.current);
+    setSuccessRaw(message);
+    if (message) {
+      successTimer.current = setTimeout(() => {
+        setSuccessRaw(null);
+        successTimer.current = null;
+      }, 3000);
+    }
+  }, []);
 
   useEffect(() => {
-    if (hookError) {
-      setError(hookError);
-      const timer = setTimeout(() => setError(null), 5000);
-      return () => clearTimeout(timer);
-    }
-  }, [hookError]);
+    if (hookError) setError(hookError);
+  }, [hookError, setError]);
 
   const handleJoinRoom = useCallback(async () => {
     if (!joinCode.trim()) {
       setError('Please enter a join code');
-      setTimeout(() => setError(null), 3000);
       return;
     }
 
@@ -56,13 +86,11 @@ export function useRoomsManager() {
 
       if (response.data.pending) {
         setSuccess(response.data.message || 'Request sent! Waiting for owner approval.');
-        setTimeout(() => setSuccess(null), 4000);
         await hookRefresh();
         return;
       }
 
       setSuccess('Successfully joined room!');
-      setTimeout(() => setSuccess(null), 3000);
       if (response.data.room) {
         const joinedRoom = {
           ...response.data.room,
@@ -80,11 +108,10 @@ export function useRoomsManager() {
     } catch (err: any) {
       console.error('Error joining room:', err);
       setError(err.response?.data?.message || err.message || 'Failed to join room');
-      setTimeout(() => setError(null), 5000);
     } finally {
       setJoiningRoom(false);
     }
-  }, [joinCode, router, hookRefresh, markRoomJoined]);
+  }, [joinCode, router, hookRefresh, markRoomJoined, setError, setSuccess]);
 
   const handleJoinPublicRoom = useCallback(async (room: RoomDetail) => {
     try {
@@ -98,14 +125,12 @@ export function useRoomsManager() {
 
       if (response.data.pending) {
         setSuccess(response.data.message || 'Request sent! Waiting for owner approval.');
-        setTimeout(() => setSuccess(null), 4000);
         markRoomJoined({ ...room, userRole: 'pending' });
         hookRefresh();
         return;
       }
 
       setSuccess('Successfully joined room!');
-      setTimeout(() => setSuccess(null), 3000);
       const joinedRoom = response.data.room
         ? { ...room, ...response.data.room, id: response.data.room._id || response.data.room.id || room.id }
         : room;
@@ -117,11 +142,10 @@ export function useRoomsManager() {
         params: { roomId: joinedRoom.id },
       });
     } catch (err: any) {
-      console.error('Error joining room:', err);
+      console.error('Error joining public room:', err);
       setError(err.response?.data?.message || err.message || 'Failed to join room');
-      setTimeout(() => setError(null), 5000);
     }
-  }, [router, hookRefresh, markRoomJoined]);
+  }, [router, hookRefresh, markRoomJoined, setError, setSuccess]);
 
   const filteredMyRooms = useMemo(() => myRooms.filter(room => {
     const isExpired = room.endDate && new Date() > new Date(room.endDate);

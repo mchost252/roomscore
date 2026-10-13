@@ -1,0 +1,2 @@
+ALTER TABLE "Room"
+ALTER COLUMN "membersCanInvite" SET DEFAULT TRUE;

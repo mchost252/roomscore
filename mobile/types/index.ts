@@ -52,6 +52,9 @@ export interface UserProfile {
   email?: string;
   createdAt?: string;
   timezone?: string;
+  city?: string;
+  country?: string;
+  countryCode?: string;
   totalTasksCompleted?: number;
   xp?: number;
   streak?: number;

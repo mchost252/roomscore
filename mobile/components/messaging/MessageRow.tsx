@@ -104,6 +104,11 @@ const styles = StyleSheet.create({
   container: {
     marginVertical: 1,
   },
+  /**
+   * Inset matches the media/text line rather than the screen edge. 18 was a magic
+   * number chosen when the message list had 14px of padding; the content padding
+   * now differs per screen, so the metadata follows the bubble content instead.
+   */
   meta: {
     flexDirection: 'row',
     alignItems: 'center',

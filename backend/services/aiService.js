@@ -24,7 +24,16 @@ const OPENAI_API_KEY = process.env.OPENAI_API_KEY || '';
  * @param {object} params.clarifications - { question: answer } pairs
  * @param {object} params.userProfile - learned preferences
  */
-function buildPrompt({ taskTitle, taskType, priority, clarifications = {}, userProfile = {} }) {
+function buildPrompt({
+  taskTitle,
+  taskType,
+  priority,
+  clarifications = {},
+  userProfile = {},
+  dueDate,
+  notesContext,
+  localContext,
+}) {
   const clarificationText = Object.entries(clarifications)
     .map(([q, a]) => `- ${q}: ${a}`)
     .join('\n') || 'None provided.';
@@ -32,6 +41,17 @@ function buildPrompt({ taskTitle, taskType, priority, clarifications = {}, userP
   const profileText = Object.keys(userProfile).length > 0
     ? JSON.stringify(userProfile, null, 2)
     : 'No profile data yet.';
+  const localContextText = localContext
+    ? `Current local date and time: ${localContext.currentDateTime}
+Locale: ${localContext.locale}
+Time zone: ${localContext.timeZone}`
+    : 'Current local date, time, and region are unavailable.';
+  const scheduleText = dueDate
+    ? `User-selected task date and time: ${dueDate}`
+    : 'No specific due date or time was selected.';
+  const notesText = typeof notesContext === 'string' && notesContext.trim()
+    ? notesContext.trim().slice(0, 1200)
+    : 'No extra task notes.';
 
   const systemPrompt = `You are Krios AI, a smart personal task assistant embedded inside a productivity app.
 Your job is to help users complete their tasks more easily and enjoyably.
@@ -42,6 +62,13 @@ You always respond with a valid JSON object — nothing else, no markdown fences
 Title: "${taskTitle}"
 Type: ${taskType || 'one-time'}
 Priority: ${priority || 'medium'}
+${scheduleText}
+
+User's local context:
+${localContextText}
+
+Task-specific notes and constraints:
+${notesText}
 
 Clarification answers provided:
 ${clarificationText}
@@ -76,6 +103,10 @@ Rules:
 - resource: pick the single most useful real app/site for this task
 - If the task is simple and needs no resource, set resource to null
 - estimatedTime: realistic based on task type
+- Use the user's local date, current time, time zone, selected schedule, notes, and clarifications when deciding what is achievable today.
+- If it is already late locally, do not assume the user has a full day available; suggest a small, time-bounded next action or a realistic next scheduled opportunity.
+- Make each step concrete, safe, and achievable with ordinary resources. Do not invent the user's location, access, equipment, budget, skill level, or available time.
+- Use the user's locale for date/time wording where relevant. Do not claim to know their city or local services from a time zone.
 - All text should feel warm, human, and encouraging`;
 
   return { systemPrompt, userPrompt };

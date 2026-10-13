@@ -1,208 +1,187 @@
-import React, { useEffect, useRef, useCallback } from 'react';
-import { View, Animated, Dimensions, StyleSheet, Easing, Platform } from 'react-native';
-import * as Haptics from 'expo-haptics';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { View, StyleSheet, Dimensions, Platform } from 'react-native';
+import * as Haptics from '../utils/haptics';
+import Animated, {
+  useAnimatedStyle,
+  useSharedValue,
+  withTiming,
+  withDelay,
+  Easing,
+} from 'react-native-reanimated';
 
 const { width: W, height: H } = Dimensions.get('window');
 
-interface ConfettiPiece {
-  id: number;
-  x: Animated.Value;
-  y: Animated.Value;
-  rotate: Animated.Value;
-  scale: Animated.Value;
-  opacity: Animated.Value;
+export type CelebrationPriority = 'urgent' | 'high' | 'medium' | 'low';
+
+type Shape = 'circle' | 'square' | 'streamer';
+
+interface Piece {
+  id: string;
   color: string;
-  shape: 'circle' | 'square' | 'line';
-  sway: Animated.Value;
+  shape: Shape;
+  size: number;
+  startX: number;
+  drift: number;
+  spin: number;
+  duration: number;
+  delay: number;
+}
+
+/**
+ * A deliberately wide, multi-hue palette. The previous per-priority palettes
+ * (e.g. medium = indigo/violet/periwinkle) were three near-identical blues,
+ * which read as "one colour" rather than confetti.
+ */
+const CELEBRATION_COLORS = [
+  '#f43f5e', // rose
+  '#fb923c', // orange
+  '#fbbf24', // amber
+  '#a3e635', // lime
+  '#34d399', // emerald
+  '#22d3ee', // cyan
+  '#818cf8', // indigo
+  '#c084fc', // violet
+  '#f472b6', // pink
+];
+
+const PIECE_COUNTS: Record<CelebrationPriority, number> = {
+  urgent: 26,
+  high: 22,
+  medium: 18,
+  low: 12,
+};
+
+const SHAPES: Shape[] = ['circle', 'square', 'streamer'];
+
+function buildPieces(priority: CelebrationPriority, runId: number): Piece[] {
+  const count = PIECE_COUNTS[priority] || PIECE_COUNTS.medium;
+  // Deterministic per-run shuffle so every piece gets a different colour.
+  const bag = [...CELEBRATION_COLORS];
+  for (let i = bag.length - 1; i > 0; i -= 1) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [bag[i], bag[j]] = [bag[j], bag[i]];
+  }
+
+  return Array.from({ length: count }, (_, i) => ({
+    id: `${runId}-${i}`,
+    color: bag[i % bag.length],
+    shape: SHAPES[Math.floor(Math.random() * SHAPES.length)],
+    size: 6 + Math.random() * 6,
+    startX: Math.random() * W,
+    drift: -70 + Math.random() * 140,
+    spin: (Math.random() < 0.5 ? -1 : 1) * (540 + Math.random() * 900),
+    duration: 1250 + Math.random() * 750,
+    delay: Math.random() * 220,
+  }));
+}
+
+function ConfettiPiece({ piece }: { piece: Piece }) {
+  const progress = useSharedValue(0);
+
+  useEffect(() => {
+    progress.value = withDelay(
+      piece.delay,
+      withTiming(1, { duration: piece.duration, easing: Easing.linear }),
+    );
+  }, [piece.delay, piece.duration, progress]);
+
+  const animatedStyle = useAnimatedStyle(() => {
+    const p = progress.value;
+    const fall = -80 + p * (H + 220);
+    const sway = Math.sin(p * Math.PI * 3) * piece.drift;
+    const fade = p < 0.12 ? p / 0.12 : p > 0.78 ? 1 - (p - 0.78) / 0.22 : 1;
+    const pop = p < 0.1 ? 0.4 + (p / 0.1) * 0.6 : 1;
+
+    return {
+      opacity: fade,
+      transform: [
+        { translateX: piece.startX + sway },
+        { translateY: fall },
+        { rotate: `${p * piece.spin}deg` },
+        { scale: pop },
+      ],
+    };
+  });
+
+  const isStreamer = piece.shape === 'streamer';
+  const isCircle = piece.shape === 'circle';
+
+  return (
+    <Animated.View
+      style={[
+        styles.piece,
+        {
+          width: isStreamer ? 3 : piece.size,
+          height: isStreamer ? piece.size * 2.4 : piece.size,
+          borderRadius: isCircle ? piece.size / 2 : isStreamer ? 1.5 : 1.5,
+          backgroundColor: piece.color,
+        },
+        animatedStyle,
+      ]}
+    />
+  );
 }
 
 interface Props {
   show: boolean;
-  priority: 'urgent' | 'high' | 'medium' | 'low';
+  priority: CelebrationPriority;
   onComplete?: () => void;
 }
 
-const KRIOS_COLORS = {
-  purple: '#8b5cf6',
-  indigo: '#6366f1',
-  gold: '#f59e0b',
-  emerald: '#10b981',
-  crimson: '#ef4444',
-};
+const TOTAL_DURATION = 2100;
 
-const COLORS: Record<string, string[]> = {
-  urgent: [KRIOS_COLORS.crimson, KRIOS_COLORS.gold, '#f97316'],
-  high:   [KRIOS_COLORS.gold, KRIOS_COLORS.indigo, '#fb923c'],
-  medium: [KRIOS_COLORS.indigo, KRIOS_COLORS.purple, '#a78bfa'],
-  low:    [KRIOS_COLORS.emerald, '#06b6d4', '#14b8a6'],
-};
+export default function ConfettiCelebration({ show, priority, onComplete }: Props) {
+  const [runId, setRunId] = useState(0);
+  const [isVisible, setIsVisible] = useState(false);
 
-const PIECE_COUNTS: Record<string, number> = {
-  urgent: 28,
-  high: 22,
-  medium: 16,
-  low: 10,
-};
-
-const SHAPES: Array<ConfettiPiece['shape']> = ['circle', 'square', 'line'];
-
-export default React.memo(function ConfettiCelebration({ show, priority, onComplete }: Props) {
-  const confettiPieces = useRef<ConfettiPiece[]>([]);
-  const [isVisible, setIsVisible] = React.useState(false);
-  const animationRef = useRef<Animated.CompositeAnimation | null>(null);
-  const hideTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const completedRef = useRef(false);
-  const shakeAnim = useRef(new Animated.Value(0)).current;
-
-  const completeOnce = useCallback(() => {
-    if (completedRef.current) return;
-    completedRef.current = true;
-    setIsVisible(false);
-    onComplete?.();
-  }, [onComplete]);
-
-  const cleanup = useCallback(() => {
-    if (hideTimeoutRef.current) {
-      clearTimeout(hideTimeoutRef.current);
-      hideTimeoutRef.current = null;
-    }
-    if (animationRef.current) {
-      animationRef.current.stop();
-      animationRef.current = null;
-    }
-    confettiPieces.current = [];
-    shakeAnim.setValue(0);
-  }, []);
+  // Callers commonly pass an inline arrow, which changes identity on every
+  // render. Holding it in a ref keeps the animation effect keyed to `show`
+  // only, so a parent re-render can never restart the confetti mid-flight.
+  const onCompleteRef = useRef(onComplete);
+  onCompleteRef.current = onComplete;
 
   useEffect(() => {
     if (!show) {
-      cleanup();
       setIsVisible(false);
-      return;
+      return undefined;
     }
 
-    cleanup();
-    completedRef.current = false;
+    setRunId(id => id + 1);
     setIsVisible(true);
-
-    const pieceCount = PIECE_COUNTS[priority] || PIECE_COUNTS.medium;
-    const colors = COLORS[priority] || COLORS.medium;
-
-    confettiPieces.current = Array.from({ length: pieceCount }, (_, i) => ({
-      id: i,
-      x: new Animated.Value(Math.random() * W),
-      y: new Animated.Value(-100 - Math.random() * 200),
-      rotate: new Animated.Value(0),
-      scale: new Animated.Value(0.4 + Math.random() * 0.8),
-      opacity: new Animated.Value(0),
-      sway: new Animated.Value(0),
-      color: colors[Math.floor(Math.random() * colors.length)],
-      shape: SHAPES[Math.floor(Math.random() * SHAPES.length)],
-    }));
 
     if (Platform.OS !== 'web') {
       Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
     }
-    
-    const shake = Animated.sequence([
-      Animated.timing(shakeAnim, { toValue: 8, duration: 40, useNativeDriver: true }),
-      Animated.timing(shakeAnim, { toValue: -8, duration: 40, useNativeDriver: true }),
-      Animated.timing(shakeAnim, { toValue: 0, duration: 40, useNativeDriver: true }),
-    ]);
 
-    const animations = confettiPieces.current.map((piece) => {
-      const duration = 1450 + Math.random() * 950;
-      const swayAmount = -30 + Math.random() * 60;
+    // Safety net only. The visual animation runs on the UI thread, so this
+    // timer never has to keep up with frames.
+    const timer = setTimeout(() => {
+      setIsVisible(false);
+      onCompleteRef.current?.();
+    }, TOTAL_DURATION);
 
-      const fallAnim = Animated.timing(piece.y, {
-        toValue: H + 120,
-        duration,
-        easing: Easing.linear,
-        useNativeDriver: true,
-      });
+    return () => clearTimeout(timer);
+  }, [show, priority]);
 
-      const swayAnim = Animated.timing(piece.sway, {
-        toValue: swayAmount,
-        duration,
-        easing: Easing.inOut(Easing.sin),
-        useNativeDriver: true,
-      });
-
-      const opacityAnim = Animated.sequence([
-        Animated.timing(piece.opacity, { toValue: 1, duration: 180, useNativeDriver: true }),
-        Animated.timing(piece.opacity, { toValue: 0, duration: 360, delay: Math.max(240, duration - 720), useNativeDriver: true }),
-      ]);
-
-      const rotateAnim = Animated.timing(piece.rotate, {
-        toValue: 1,
-        duration: duration * 0.9,
-        easing: Easing.linear,
-        useNativeDriver: true,
-      });
-
-      return Animated.parallel([fallAnim, swayAnim, opacityAnim, rotateAnim]);
-    });
-
-    const finalAnimation = Animated.parallel([
-      shake,
-      Animated.stagger(3, animations),
-    ]);
-
-    animationRef.current = finalAnimation;
-    finalAnimation.start(({ finished }) => {
-      if (finished) {
-        completeOnce();
-      }
-    });
-    hideTimeoutRef.current = setTimeout(() => {
-      cleanup();
-      completeOnce();
-    }, 2600);
-
-    return cleanup;
-  }, [show, priority, cleanup, completeOnce]);
+  const pieces = useMemo(() => buildPieces(priority, runId), [priority, runId]);
 
   if (!isVisible) return null;
 
   return (
-    <Animated.View 
-      style={[styles.container, { transform: [{ translateX: shakeAnim }] }]} 
-      pointerEvents="none"
-    >
-      {confettiPieces.current.map((piece) => (
-        <Animated.View
-          key={piece.id}
-          style={[
-            styles.piece,
-            {
-              backgroundColor: piece.color,
-              width: piece.shape === 'line' ? 2 : 8,
-              height: piece.shape === 'line' ? 12 : 8,
-              borderRadius: piece.shape === 'circle' ? 4 : 1,
-              opacity: piece.opacity,
-              transform: [
-                { translateX: piece.x },
-                { translateY: piece.y },
-                { translateX: piece.sway },
-                { rotate: piece.rotate.interpolate({
-                  inputRange: [0, 1],
-                  outputRange: ['0deg', `${720 + Math.random() * 1440}deg`],
-                }) },
-                { scale: piece.scale },
-              ],
-            },
-          ]}
-        />
+    <View style={styles.container} pointerEvents="none">
+      {pieces.map(piece => (
+        <ConfettiPiece key={piece.id} piece={piece} />
       ))}
-    </Animated.View>
+    </View>
   );
-});
+}
 
 const styles = StyleSheet.create({
   container: {
     ...StyleSheet.absoluteFillObject,
     zIndex: 99999,
     elevation: 99999,
+    overflow: 'hidden',
   },
   piece: {
     position: 'absolute',

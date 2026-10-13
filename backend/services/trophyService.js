@@ -2,6 +2,8 @@ const { prisma } = require('../config/database');
 const logger = require('../utils/logger');
 const { getIO } = require('../socket/io');
 const { TROPHIES, getTrophy, listTrophies } = require('../catalog/trophies');
+const NotificationService = require('./notificationService');
+const PushNotificationService = require('./pushNotificationService');
 
 /**
  * Per-criterion evaluators.
@@ -180,7 +182,7 @@ const clamp = (n, min, max) => Math.max(min, Math.min(max, n));
  * @param {boolean} [opts.silent]  if true, do not emit socket events
  * @returns {Promise<Array<object>>} newly unlocked trophies (with catalog data + unlockedAt)
  */
-async function evaluateAndUnlock(userId, { silent = false } = {}) {
+async function evaluateAndUnlockInternal(userId, { silent = false } = {}) {
   if (!userId) return [];
 
   // Read existing state once so we know what was already unlocked.
@@ -237,10 +239,24 @@ async function evaluateAndUnlock(userId, { silent = false } = {}) {
   }
 
   if (!silent && newlyUnlocked.length > 0) {
-    emitUnlocks(userId, newlyUnlocked);
+    await emitUnlocks(userId, newlyUnlocked);
   }
 
   return newlyUnlocked;
+}
+
+const evaluationQueues = new Map();
+
+function evaluateAndUnlock(userId, options = {}) {
+  const previous = evaluationQueues.get(userId) || Promise.resolve();
+  const current = previous
+    .catch(() => {})
+    .then(() => evaluateAndUnlockInternal(userId, options));
+  evaluationQueues.set(userId, current);
+  current.finally(() => {
+    if (evaluationQueues.get(userId) === current) evaluationQueues.delete(userId);
+  }).catch(() => {});
+  return current;
 }
 
 async function recheckLegendary(userId, previouslyUnlockedSet) {
@@ -296,7 +312,23 @@ async function getTrophiesForUser(userId) {
   });
 }
 
-function emitUnlocks(userId, trophies) {
+async function emitUnlocks(userId, trophies) {
+  await Promise.allSettled(trophies.map(async trophy => {
+    await NotificationService.createNotification({
+      recipientId: userId,
+      type: 'achievement_unlocked',
+      title: `Trophy unlocked: ${trophy.title || trophy.name || 'Achievement'}`,
+      message: trophy.description || 'A new achievement is now yours.',
+      entityId: trophy.id,
+      data: {
+        trophyId: trophy.id,
+        category: trophy.category,
+        rarity: trophy.rarity,
+      },
+    });
+    await PushNotificationService.notifyAchievement(userId, trophy);
+  }));
+
   const io = getIO();
   if (!io) return;
   try {

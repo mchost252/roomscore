@@ -5,6 +5,12 @@ const { protect } = require('../middleware/auth');
 const logger = require('../utils/logger');
 const NotificationService = require('../services/notificationService');
 
+function parseData(value) {
+  if (value && typeof value === 'object') return value;
+  if (typeof value !== 'string') return {};
+  try { return JSON.parse(value); } catch (_) { return {}; }
+}
+
 // @route   GET /api/notifications/unread-count
 // @desc    Get unread notifications count
 // @access  Private
@@ -43,9 +49,22 @@ router.get('/preferences', protect, async (req, res, next) => {
 router.put('/preferences', protect, async (req, res, next) => {
   try {
     const body = req.body || {};
+    if (body.roomPrivacy !== undefined && (
+      typeof body.roomPrivacy !== 'object'
+      || body.roomPrivacy === null
+      || Array.isArray(body.roomPrivacy)
+      || Object.entries(body.roomPrivacy).some(([key, value]) =>
+        key === 'invitePromptVersion'
+          ? !Number.isInteger(value) || value < 0
+          : !['inviteOnly', 'invitePromptSeen'].includes(key) || typeof value !== 'boolean',
+      )
+    )) {
+      return res.status(400).json({ success: false, message: 'roomPrivacy settings contain an invalid value' });
+    }
     const preferences = await NotificationService.updatePreferences(req.user.id, {
       enabled: body.enabled,
       categories: body.categories,
+      roomPrivacy: body.roomPrivacy,
       sound: body.sound,
       vibration: body.vibration,
       quietHours: body.quietHours,
@@ -86,6 +105,7 @@ router.get('/', protect, async (req, res, next) => {
     // Format for frontend compatibility
     const notifications = items.map(n => ({
       ...n,
+      data: parseData(n.data),
       _id: n.id,
       isRead: n.read
     }));
@@ -162,17 +182,14 @@ router.put('/read-all', protect, async (req, res, next) => {
     });
 
     const io = req.app.get('io');
+    const counts = await NotificationService.getUnreadSummary(req.user.id);
     io.to(`user:${req.user.id}`).emit('notification:readAll');
-    io.to(`user:${req.user.id}`).emit('notification:unreadCount', { unreadCount: 0 });
-    io.to(`user:${req.user.id}`).emit(
-      'notification:counts',
-      await NotificationService.getUnreadSummary(req.user.id),
-    );
+    io.to(`user:${req.user.id}`).emit('notification:counts', counts);
 
     res.json({
       success: true,
       message: 'All notifications marked as read',
-      unreadCount: 0
+      counts,
     });
   } catch (error) {
     next(error);
@@ -207,12 +224,13 @@ router.delete('/:id', protect, async (req, res, next) => {
       where: { userId: req.user.id, read: false }
     });
     io.to(`user:${req.user.id}`).emit('notification:deleted', { id: req.params.id });
-    io.to(`user:${req.user.id}`).emit('notification:unreadCount', { unreadCount });
+    const counts = await NotificationService.getUnreadSummary(req.user.id);
+    io.to(`user:${req.user.id}`).emit('notification:counts', counts);
 
     res.json({
       success: true,
       message: 'Notification deleted',
-      unreadCount
+      counts
     });
   } catch (error) {
     next(error);
@@ -232,16 +250,14 @@ router.delete('/', protect, async (req, res, next) => {
     });
 
     const io = req.app.get('io');
-    const unreadCount = await prisma.notification.count({
-      where: { userId: req.user.id, read: false }
-    });
+    const counts = await NotificationService.getUnreadSummary(req.user.id);
     io.to(`user:${req.user.id}`).emit('notification:clearedRead');
-    io.to(`user:${req.user.id}`).emit('notification:unreadCount', { unreadCount });
+    io.to(`user:${req.user.id}`).emit('notification:counts', counts);
 
     res.json({
       success: true,
       message: 'All read notifications deleted',
-      unreadCount
+      counts
     });
   } catch (error) {
     next(error);

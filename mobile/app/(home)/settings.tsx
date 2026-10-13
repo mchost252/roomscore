@@ -4,7 +4,6 @@ import { useRouter } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import { LinearGradient } from 'expo-linear-gradient';
 import { useSettingsStore } from '../../src/store/useSettingsStore';
-import { useAuth } from '../../context/AuthContext';
 import { useTheme } from '../../context/ThemeContext';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import AsyncStorage from '@react-native-async-storage/async-storage';
@@ -13,7 +12,6 @@ import ConfirmationModal from '../../components/ConfirmationModal';
 
 export default function SettingsScreen() {
   const router = useRouter();
-  const { user, logout } = useAuth();
   const { colors, gradients, isDark, setTheme } = useTheme();
   const fadeAnim  = useRef(new Animated.Value(1)).current;
   const slideAnim = useRef(new Animated.Value(0)).current;
@@ -37,17 +35,19 @@ export default function SettingsScreen() {
 
   const navStyle = useSettingsStore((s) => s.navigationStyle);
   const setNavStyle = useSettingsStore((s) => s.setNavigationStyle);
+  const hapticFeedback = useSettingsStore((s) => s.hapticsEnabled);
+  const setHaptics = useSettingsStore((s) => s.setHaptics);
   const [notifications, setNotifications] = useState(true);
   const [soundEffects, setSoundEffects] = useState(true);
-  const [hapticFeedback, setHapticFeedback] = useState(true);
   const [notificationCategories, setNotificationCategories] = useState<Record<string, boolean>>({});
+  const [roomInviteOnly, setRoomInviteOnly] = useState(false);
   const [quietHoursEnabled, setQuietHoursEnabled] = useState(false);
+  const [radarReminderMode, setRadarReminderMode] = useState<'gentle' | 'balanced' | 'minimal' | 'off'>('gentle');
   const [infoModal, setInfoModal] = useState<{ visible: boolean; title: string; message: string }>({
     visible: false,
     title: '',
     message: '',
   });
-  const [logoutModalVisible, setLogoutModalVisible] = useState(false);
 
   useEffect(() => {
     loadSettings();
@@ -65,12 +65,14 @@ export default function SettingsScreen() {
       ]);
       if (notif !== null) setNotifications(notif === 'true');
       if (sound !== null) setSoundEffects(sound === 'true');
-      if (haptic !== null) setHapticFeedback(haptic === 'true');
+      if (haptic !== null) setHaptics(haptic === 'true');
       if (remotePreferences) {
         setNotifications(remotePreferences.enabled !== false);
         setNotificationCategories(remotePreferences.categories || {});
         if (typeof remotePreferences.sound === 'boolean') setSoundEffects(remotePreferences.sound);
         setQuietHoursEnabled(remotePreferences.quietHours?.enabled === true);
+        setRoomInviteOnly(remotePreferences.roomPrivacy?.inviteOnly === true);
+        if (['gentle', 'balanced', 'minimal', 'off'].includes(remotePreferences.radar?.mode)) setRadarReminderMode(remotePreferences.radar.mode);
       }
     } catch (e) {}
   };
@@ -133,6 +135,21 @@ export default function SettingsScreen() {
     });
   };
 
+  const toggleRoomInviteOnly = async (value: boolean) => {
+    setRoomInviteOnly(value);
+    try {
+      await notificationService.updateRemotePreferences({ roomPrivacy: { inviteOnly: value } });
+    } catch (error) {
+      setRoomInviteOnly(!value);
+      setInfoModal({
+        visible: true,
+        title: 'Could not update privacy',
+        message: 'Your room-add privacy setting was not saved. Please try again.',
+      });
+      console.error('[Settings] Failed to update room-add privacy:', error);
+    }
+  };
+
   const toggleQuietHours = async (value: boolean) => {
     setQuietHoursEnabled(value);
     await notificationService.updateRemotePreferences({
@@ -140,13 +157,23 @@ export default function SettingsScreen() {
     });
   };
 
-  const toggleHapticFeedback = async (value: boolean) => {
-    setHapticFeedback(value);
-    await AsyncStorage.setItem('hapticFeedback', value.toString());
+  const cycleRadarReminderMode = async () => {
+    const modes: Array<typeof radarReminderMode> = ['gentle', 'balanced', 'minimal', 'off'];
+    const next = modes[(modes.indexOf(radarReminderMode) + 1) % modes.length];
+    setRadarReminderMode(next);
+    await notificationService.updateRemotePreferences({ radar: { mode: next } });
   };
 
-  const handleLogout = () => {
-    setLogoutModalVisible(true);
+  const radarReminderDescription = {
+    gentle: 'A gentle check-in at most every 6 hours',
+    balanced: 'A check-in at most every 4 hours',
+    minimal: 'A check-in at most every 10 hours',
+    off: 'Radar check-ins are off',
+  }[radarReminderMode];
+
+  const toggleHapticFeedback = async (value: boolean) => {
+    setHaptics(value);
+    await AsyncStorage.setItem('hapticFeedback', value.toString());
   };
 
   const accentColor = '#6366f1';
@@ -172,6 +199,7 @@ export default function SettingsScreen() {
         { icon: 'volume-high', label: 'Sound Effects', desc: 'Play sounds for actions', type: 'switch', value: soundEffects, onToggle: toggleSoundEffects },
         { icon: 'phone-portrait', label: 'Haptic Feedback', desc: 'Vibration for interactions', type: 'switch', value: hapticFeedback, onToggle: toggleHapticFeedback },
         { icon: 'moon-outline', label: 'Quiet Hours', desc: 'Pause push alerts from 10pm to 7am', type: 'switch', value: quietHoursEnabled, onToggle: toggleQuietHours },
+        { icon: 'compass-outline', label: `Radar Check-ins · ${radarReminderMode[0].toUpperCase()}${radarReminderMode.slice(1)}`, desc: radarReminderDescription, type: 'navigate', onPress: cycleRadarReminderMode },
       ],
     },
     {
@@ -185,8 +213,15 @@ export default function SettingsScreen() {
       ],
     },
     {
+      title: 'Personal Context',
+      items: [
+        { icon: 'compass-outline', label: 'Intentions & Radar', desc: 'Manage the things you are working toward and keeping in mind', type: 'navigate', onPress: () => router.push('/(home)/personal-context') },
+      ],
+    },
+    {
       title: 'Account',
       items: [
+        { icon: 'lock-closed', label: 'Room Add Privacy', desc: 'Require an invitation before someone can add you to a room', type: 'switch', value: roomInviteOnly, onToggle: toggleRoomInviteOnly },
         { icon: 'person', label: 'Edit Profile', desc: 'Change your name and avatar', type: 'navigate', onPress: () => router.push('/(home)/profile') },
         { icon: 'lock-closed', label: 'Privacy', desc: 'Manage your privacy settings', type: 'navigate', onPress: () => router.push('/(home)/blocked-users') },
       ],
@@ -214,21 +249,6 @@ export default function SettingsScreen() {
         onCancel={() => setInfoModal({ visible: false, title: '', message: '' })}
       />
 
-      <ConfirmationModal
-        visible={logoutModalVisible}
-        title="Logout"
-        message="Are you sure you want to logout?"
-        confirmText="Logout"
-        cancelText="Cancel"
-        destructive
-        isDark={isDark}
-        onCancel={() => setLogoutModalVisible(false)}
-        onConfirm={async () => {
-          setLogoutModalVisible(false);
-          await logout();
-        }}
-      />
-
       <View style={[styles.header, { paddingTop: Math.max(insets.top + 8, 52) }]}>
         <TouchableOpacity
           onPress={() => router.back()}
@@ -240,7 +260,9 @@ export default function SettingsScreen() {
         <View style={styles.placeholder} />
       </View>
 
-      <ScrollView style={styles.content} showsVerticalScrollIndicator={false} contentContainerStyle={{ paddingBottom: 40 }}>
+      {/* Fixed 40px did not clear the system navigation bar on gesture-nav devices,
+          which is where the last rows ended up underneath it. */}
+      <ScrollView style={styles.content} showsVerticalScrollIndicator={false} contentContainerStyle={{ paddingBottom: insets.bottom + 40 }}>
         {sections.map((section, si) => (
           <View key={si} style={styles.section}>
             <Text style={[styles.sectionTitle, { color: theme.textSecondary }]}>{section.title}</Text>
@@ -280,15 +302,6 @@ export default function SettingsScreen() {
             </View>
           </View>
         ))}
-
-        <TouchableOpacity
-          style={[styles.logoutButton, { borderColor: '#ef444440' }]}
-          onPress={handleLogout}
-          activeOpacity={0.7}
-        >
-          <Ionicons name="log-out-outline" size={18} color="#ef4444" />
-          <Text style={styles.logoutText}>Sign Out</Text>
-        </TouchableOpacity>
 
         <Text style={[styles.version, { color: theme.textSecondary }]}>
           Krios v1.0.0 · Made with love
@@ -332,11 +345,5 @@ const styles = StyleSheet.create({
     width: 24, height: 24, borderRadius: 12, borderWidth: 1.5,
     alignItems: 'center', justifyContent: 'center',
   },
-  logoutButton: {
-    flexDirection: 'row', alignItems: 'center', justifyContent: 'center',
-    paddingVertical: 13, borderRadius: 14, borderWidth: 1,
-    marginTop: 4, marginBottom: 16, gap: 8,
-  },
-  logoutText: { fontSize: 15, fontWeight: '600', color: '#ef4444' },
   version: { textAlign: 'center', fontSize: 11, marginBottom: 20 },
 });

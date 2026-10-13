@@ -93,7 +93,7 @@ export default function ProofUploadModal({ visible, onClose, onSkip, onUpload, m
                 {mode === 'proof' ? 'Mission Complete!' : 'Share Photo'}
               </Text>
               <Text style={[styles.subtitle, { color: colors.textSecondary }]}>
-                {mode === 'proof' ? 'Do you want to upload proof to the image wall? Ghost points await.' : 'Select a photo to share with the squad.'}
+                {mode === 'proof' ? 'Do you want to upload proof to the image wall? Ghost points await.' : 'Select a photo to share with the room.'}
               </Text>
 
               <View style={styles.optionsRow}>

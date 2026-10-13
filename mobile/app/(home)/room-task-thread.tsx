@@ -6,21 +6,24 @@
 import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import {
   View, Text, StyleSheet, TouchableOpacity, StatusBar,
-  KeyboardAvoidingView, Platform, Keyboard,
+  Platform, Keyboard,
   RefreshControl
 } from 'react-native';
 import { useLocalSearchParams, router, Stack } from 'expo-router';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import KeyboardAwareComposer from '../../components/messaging/KeyboardAwareComposer';
+import { useKeyboardInset } from '../../hooks/useKeyboardInset';
 import { LinearGradient } from 'expo-linear-gradient';
 import { BlurView } from 'expo-blur';
 import { Ionicons } from '@expo/vector-icons';
 import { FlashList, ViewToken } from '@shopify/flash-list';
-import * as Haptics from 'expo-haptics';
+import * as Haptics from '../../utils/haptics';
+import * as Clipboard from 'expo-clipboard';
 
 import { useTheme } from '../../context/ThemeContext';
 import { useAuth } from '../../context/AuthContext';
 import { useToast } from '../../context/ToastContext';
-import { webSocketManager } from '../../services/websocketService';
+import syncEngine from '../../services/syncEngine';
 import { RoomTaskNode, RoomMember, Task } from '../../types/room';
 import { taskService } from '../../services/taskService';
 import { RoomService } from '../../services/roomService';
@@ -33,6 +36,7 @@ import {
 } from '../../components/room-task-thread/SubwayNodes';
 import ProofUploadModal from '../../components/room-task-thread/ProofUploadModal';
 import MessageInput from '../../components/messaging/MessageInput';
+import MessageActionSheet from '../../components/messaging/MessageActionSheet';
 import Animated, { FadeIn, FadeOut, useSharedValue, useAnimatedStyle, withTiming } from 'react-native-reanimated';
 
 type NodeType = 'date_divider' | 'proof_node' | 'chat_node' | 'system_alert_node';
@@ -83,6 +87,7 @@ const updateTaskCache = (roomId: string, taskId: string, isCompleted: boolean, u
 export default function RoomTaskThread() {
   const { isDark, colors } = useTheme();
   const insets = useSafeAreaInsets();
+  const keyboardInset = useKeyboardInset();
   const { user } = useAuth();
   const { showToast } = useToast();
   const [commsStatus, setCommsStatus] = useState<'online' | 'connecting' | 'offline'>('connecting');
@@ -118,22 +123,34 @@ export default function RoomTaskThread() {
   const [completions, setCompletions] = useState<{userId?: string}[]>([]);
   const [taskParticipants, setTaskParticipants] = useState<RoomMember[]>([]);
   const [floatingDate, setFloatingDate] = useState<string | null>(null);
+  const [showScrollDown, setShowScrollDown] = useState(false);
+  const [composerHeight, setComposerHeight] = useState(64);
+  const [nodeActionTarget, setNodeActionTarget] = useState<RoomTaskNode | null>(null);
   const isScrolling = useSharedValue(0);
 
   const listRef = useRef<FlashList<FlattenedNode>>(null);
   const atEndRef = useRef(true);
+  const lastAtEndRef = useRef(true);
+  const pinOnKeyboardOpenRef = useRef(false);
 
   // Keep pinned to the latest node when the keyboard opens mid-conversation.
   useEffect(() => {
-    const sub = Keyboard.addListener('keyboardDidShow', () => {
-      if (atEndRef.current) {
-        requestAnimationFrame(() => {
-          try { listRef.current?.scrollToEnd({ animated: true }); } catch {}
-        });
-      }
+    const willShow = Keyboard.addListener('keyboardWillShow', () => {
+      pinOnKeyboardOpenRef.current = atEndRef.current;
     });
-    return () => sub.remove();
-  }, []);
+    const didShow = Keyboard.addListener('keyboardDidShow', () => {
+      if (!pinOnKeyboardOpenRef.current && !lastAtEndRef.current) return;
+      if (nodes.length === 0) return;
+      requestAnimationFrame(() => {
+        listRef.current?.scrollToEnd({ animated: false });
+        setTimeout(() => listRef.current?.scrollToEnd({ animated: true }), 60);
+      });
+    });
+    return () => {
+      willShow.remove();
+      didShow.remove();
+    };
+  }, [nodes.length]);
   const processedNodeIds = useRef<Set<string>>(new Set());
   const [hasScrolledInit, setHasScrolledInit] = useState(false);
 
@@ -224,14 +241,21 @@ export default function RoomTaskThread() {
     RoomService.getRoomMembers(roomId).then(setRoomMembers).catch(() => {});
   }, [taskId, roomId, refreshAll]);
 
+  const removeThreadNode = useCallback((nodeId: string) => {
+    setNodes(prev => prev.filter(node =>
+      node.id !== nodeId && node._id !== nodeId && node.clientReferenceId !== nodeId,
+    ));
+    setReplyTo(prev => prev?.id === nodeId ? null : prev);
+    void roomTaskNodeService.deleteNode(taskId, nodeId);
+  }, [taskId]);
+
   // ── WebSocket ─────────────────────────────────────────────────────────────
   useEffect(() => {
     if (!taskId || !roomId) return;
     
-    // Always ensure we are connected to the correct room room
-    webSocketManager.connect(roomId);
+    syncEngine.joinRoom(roomId);
 
-    const updateStatus = () => setCommsStatus(webSocketManager.isConnectedToServer() ? 'online' : 'connecting');
+    const updateStatus = () => setCommsStatus(syncEngine.connected ? 'online' : 'connecting');
     updateStatus();
 
 
@@ -278,6 +302,12 @@ export default function RoomTaskThread() {
           return next;
         });
       }
+    };
+
+    const handleNodeDeleted = (data: any) => {
+      if (data.roomId !== roomId || data.taskId !== taskId || !data.nodeId) return;
+      if (data.scope === 'me' && data.userId && data.userId !== user?.id) return;
+      removeThreadNode(data.nodeId);
     };
 
     const handleTaskCompleted = (data: any) => {
@@ -336,35 +366,28 @@ export default function RoomTaskThread() {
       }
     };
 
-    webSocketManager.on('connect', updateStatus);
-    webSocketManager.on('disconnect', () => setCommsStatus('offline'));
-    webSocketManager.on('node:created', handleNodeCreated);
-    webSocketManager.on('thread:node_created', handleNodeCreated);
-    webSocketManager.on('node:updated', handleNodeUpdated);
-    webSocketManager.on('thread:node_updated', handleNodeUpdated);
-    webSocketManager.on('task:completed', handleTaskCompleted);
-    webSocketManager.on('task:uncompleted', handleTaskUncompleted);
-    webSocketManager.on('task:updated', handleTaskUpdated);
-    webSocketManager.on('task:deleted', handleTaskDeleted);
-    webSocketManager.on('task:joined', handleTaskJoined);
-    webSocketManager.on('task:left', handleTaskLeft);
-    webSocketManager.on('member:joined', handleMemberJoined);
+    const unsubs = [
+      syncEngine.on('socket:connected', updateStatus),
+      syncEngine.on('socket:disconnected', () => setCommsStatus('offline')),
+      syncEngine.on('node:created', handleNodeCreated),
+      syncEngine.on('thread:node_created', handleNodeCreated),
+      syncEngine.on('node:updated', handleNodeUpdated),
+      syncEngine.on('thread:node_updated', handleNodeUpdated),
+      syncEngine.on('thread:node_deleted', handleNodeDeleted),
+      syncEngine.on('task:completed', handleTaskCompleted),
+      syncEngine.on('task:uncompleted', handleTaskUncompleted),
+      syncEngine.on('task:updated', handleTaskUpdated),
+      syncEngine.on('task:deleted', handleTaskDeleted),
+      syncEngine.on('task:joined', handleTaskJoined),
+      syncEngine.on('task:left', handleTaskLeft),
+      syncEngine.on('member:joined', handleMemberJoined),
+    ];
 
     return () => {
-      webSocketManager.off('connect', updateStatus);
-      webSocketManager.off('node:created', handleNodeCreated);
-      webSocketManager.off('thread:node_created', handleNodeCreated);
-      webSocketManager.off('node:updated', handleNodeUpdated);
-      webSocketManager.off('thread:node_updated', handleNodeUpdated);
-      webSocketManager.off('task:completed', handleTaskCompleted);
-      webSocketManager.off('task:uncompleted', handleTaskUncompleted);
-      webSocketManager.off('task:updated', handleTaskUpdated);
-      webSocketManager.off('task:deleted', handleTaskDeleted);
-      webSocketManager.off('task:joined', handleTaskJoined);
-      webSocketManager.off('task:left', handleTaskLeft);
-      webSocketManager.off('member:joined', handleMemberJoined);
+      unsubs.forEach(unsubscribe => unsubscribe());
+      syncEngine.leaveRoom(roomId);
     };
-  }, [taskId, roomId, user]);
+  }, [taskId, roomId, user, removeThreadNode]);
 
   const handleLoadMore = async () => {
     if (loadingMore || !hasMoreNodes || nodes.length === 0) return;
@@ -497,14 +520,56 @@ export default function RoomTaskThread() {
     showToast({ message: 'Proof Approved', type: 'success' });
   }, [taskId, roomId, showToast]);
 
-  const handleReply = useCallback((node: RoomTaskNode) => {
+const handleReply = useCallback((node: RoomTaskNode) => {
     const isMine = node.userId === user?.id || node.user?.id === user?.id;
+    // Media nodes have no text; label them so the reply strip is readable.
+    const label = (node.caption || node.content || '').trim()
+      || (node.mediaUrl ? 'Photo' : '');
     setReplyTo({
       id: node.id,
-      text: node.caption || node.content || '',
+      text: label,
       username: isMine ? 'You' : (node.user?.username || 'User'),
     });
   }, [user]);
+
+  // ─── Jump to the node a reply quotes ────────────────────────────────────────
+// Tapping the quoted strip scrolls to that node and flashes it. The message
+// body itself stays inert on tap.
+const [flashId, setFlashId] = useState<string | null>(null);
+const flashTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+const handleJumpToReply = useCallback((nodeId: string) => {
+  // flattenData interleaves date dividers, so match on the node key itself
+  // rather than assuming the index of the node in `nodes`.
+  const index = flattenedData.findIndex(
+    item => item.type === 'chat_node' && item.id === nodeId,
+  );
+  if (index < 0) return;
+
+  try {
+    listRef.current?.scrollToIndex({ index, animated: true, viewPosition: 0.08 });
+  } catch {
+    listRef.current?.scrollToEnd({ animated: false });
+    return;
+  }
+
+  if (flashTimer.current) clearTimeout(flashTimer.current);
+  setFlashId(nodeId);
+  flashTimer.current = setTimeout(() => setFlashId(null), 1400);
+}, [flattenedData]);
+
+useEffect(() => () => {
+  if (flashTimer.current) clearTimeout(flashTimer.current);
+}, []);
+
+const handleDeleteNode = useCallback((node: RoomTaskNode, scope: 'me' | 'everyone') => {
+    const nodeId = node.id || node._id || node.clientReferenceId;
+    if (!nodeId) return;
+    removeThreadNode(nodeId);
+    void taskService.deleteRoomTaskNode(roomId, taskId, nodeId, scope).catch(error => {
+      console.warn('[RoomTaskThread] Node deletion failed:', error);
+    });
+  }, [roomId, taskId, removeThreadNode]);
 
   const handleSendChat = async () => {
     if (!inputText.trim()) return;
@@ -609,12 +674,22 @@ export default function RoomTaskThread() {
   const renderItem = useCallback(({ item }: { item: FlattenedNode }) => {
     switch (item.type) {
       case 'date_divider': return <DateDividerNode dateLabel={item.data} />;
-      case 'proof_node': return <ProofNode node={item.data} currentUserId={user?.id || ''} isOwner={isRoomOwner} isLast={item.isLast} onVouch={handleVouch} onApprove={handleApprove} />;
+      case 'proof_node': return <ProofNode node={item.data} currentUserId={user?.id || ''} isOwner={isRoomOwner} isLast={item.isLast} onVouch={handleVouch} onApprove={handleApprove} onLongPress={setNodeActionTarget} />;
       case 'system_alert_node': return <SystemAlertNode node={item.data} isLast={item.isLast} />;
-      case 'chat_node': return <ChatNode node={item.data} isLast={item.isLast} currentUserId={user?.id || ''} onReply={handleReply} />;
+      case 'chat_node': return (
+      <ChatNode
+        node={item.data}
+        isLast={item.isLast}
+        currentUserId={user?.id || ''}
+        onReply={handleReply}
+        onLongPress={setNodeActionTarget}
+        onJumpToReply={handleJumpToReply}
+        highlighted={flashId === item.data.id}
+      />
+    );
       default: return null;
     }
-  }, [user, isRoomOwner, handleVouch, handleApprove, handleReply]);
+  }, [user, isRoomOwner, handleVouch, handleApprove, handleReply, handleJumpToReply, flashId]);
 
   const floatingDateStyle = useAnimatedStyle(() => ({
     opacity: withTiming(isScrolling.value, { duration: 300 }),
@@ -623,6 +698,19 @@ export default function RoomTaskThread() {
 
   return (
     <View style={styles.root}>
+      <MessageActionSheet
+        visible={!!nodeActionTarget}
+        canDeleteForEveryone={!!nodeActionTarget && (
+          nodeActionTarget.userId === user?.id || nodeActionTarget.user?.id === user?.id || isRoomOwner
+        )}
+        onClose={() => setNodeActionTarget(null)}
+        onReply={() => nodeActionTarget && handleReply(nodeActionTarget)}
+        onCopy={() => {
+          if (nodeActionTarget) void Clipboard.setStringAsync(nodeActionTarget.caption || nodeActionTarget.content || '');
+        }}
+        onDeleteForMe={() => nodeActionTarget && handleDeleteNode(nodeActionTarget, 'me')}
+        onDeleteForEveryone={() => nodeActionTarget && handleDeleteNode(nodeActionTarget, 'everyone')}
+      />
       <Stack.Screen options={{ headerShown: false }} />
       <StatusBar barStyle={isDark ? "light-content" : "dark-content"} />
       <LinearGradient colors={isDark ? ['#0a0a16', '#0d0d20', '#05050A'] : ['#ffffff', '#f8f9fa', '#f0f0f5'] as any} style={StyleSheet.absoluteFill} />
@@ -681,27 +769,51 @@ export default function RoomTaskThread() {
         <PinWallNode proofs={pinProofs} onDateChangePress={() => showToast({ message: 'Filter active' })} />
       </View>
 
-      <KeyboardAvoidingView style={styles.threadBody} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
+      <View style={styles.threadBody}>
         <View style={styles.threadList}>
           <FlashList
             ref={listRef} data={flattenedData} renderItem={renderItem} keyExtractor={i => i.id} getItemType={i => i.type} estimatedItemSize={120}
-            contentContainerStyle={{ paddingBottom: 24, paddingHorizontal: 16 }} showsVerticalScrollIndicator={false}
+            contentContainerStyle={{ paddingHorizontal: 16 }} showsVerticalScrollIndicator={false}
             keyboardShouldPersistTaps="handled"
             scrollEventThrottle={16}
             onScroll={(e) => {
               const { contentOffset, contentSize, layoutMeasurement } = e.nativeEvent;
-              atEndRef.current = contentSize.height - (contentOffset.y + layoutMeasurement.height) < 120;
+              const distanceFromEnd = contentSize.height - (contentOffset.y + layoutMeasurement.height);
+              lastAtEndRef.current = atEndRef.current;
+              atEndRef.current = distanceFromEnd < 120;
+              setShowScrollDown(distanceFromEnd >= 180);
+              if (distanceFromEnd < 120) setFloatingDate(null);
             }}
             onEndReached={handleLoadMore} onEndReachedThreshold={0.5}
             refreshControl={<RefreshControl refreshing={isRefreshing} onRefresh={refreshAll} tintColor={isDark ? '#fff' : '#000'} />}
             onViewableItemsChanged={({ viewableItems }) => {
-              const top = viewableItems.find(v => v.item.type !== 'date_divider');
+              const top = viewableItems.find(v => v.item && v.item.type !== 'date_divider');
               if (top) setFloatingDate(new Date(top.item.data.createdAt).toLocaleDateString(undefined, { weekday: 'long', month: 'short', day: 'numeric' }));
             }}
+            ListFooterComponent={<View style={{ height: composerHeight + insets.bottom + keyboardInset + 12 }} />}
             onScrollBeginDrag={() => { isScrolling.value = 1; }} onMomentumScrollEnd={() => { setTimeout(() => { isScrolling.value = 0; }, 1500); }}
           />
         </View>
-        <BlurView intensity={isDark ? 90 : 60} tint={isDark ? "dark" : "light"} style={[styles.inputBarBlur, { paddingBottom: insets.bottom || 16, borderTopColor: isDark ? 'rgba(255,255,255,0.08)' : 'rgba(0,0,0,0.08)' }]}>
+        {showScrollDown && (
+          <TouchableOpacity
+            accessibilityRole="button"
+            accessibilityLabel="Jump to latest messages"
+            onPress={() => {
+              listRef.current?.scrollToEnd({ animated: true });
+              setShowScrollDown(false);
+            }}
+            style={[styles.scrollDownButton, {
+              bottom: composerHeight + insets.bottom + keyboardInset + 14,
+            }]}
+          >
+            <Ionicons name="chevron-down" size={16} color="#fff" />
+          </TouchableOpacity>
+        )}
+        <KeyboardAwareComposer
+          guardColor={isDark ? '#080810' : '#f8f9ff'}
+          onLayout={event => setComposerHeight(event.nativeEvent.layout.height)}
+        >
+        <View style={styles.inputBarBlur}>
           <MessageInput
             value={inputText}
             onChangeText={setInputText}
@@ -711,8 +823,9 @@ export default function RoomTaskThread() {
             replyTo={replyTo}
             onCancelReply={() => setReplyTo(null)}
           />
-        </BlurView>
-      </KeyboardAvoidingView>
+        </View>
+        </KeyboardAwareComposer>
+      </View>
 
       <ProofUploadModal visible={showUploadModal} mode={uploadMode} onClose={() => setShowUploadModal(false)} onSkip={() => setShowUploadModal(false)} onUpload={handleUploadProof} />
     </View>
@@ -739,5 +852,21 @@ const styles = StyleSheet.create({
   floatingDateContainer: { position: 'absolute', left: 0, right: 0, alignItems: 'center', zIndex: 100 },
   floatingDateBadge: { paddingHorizontal: 12, paddingVertical: 6, borderRadius: 16, overflow: 'hidden' },
   floatingDateText: { fontSize: 11, fontWeight: '700', letterSpacing: 0.5 },
-  inputBarBlur: { borderTopWidth: 1, paddingTop: 12, paddingHorizontal: 12 },
+  inputBarBlur: {
+    paddingTop: 0,
+    paddingHorizontal: 0,
+  },
+  scrollDownButton: {
+    position: 'absolute',
+    right: 16,
+    bottom: 94,
+    width: 30,
+    height: 30,
+    borderRadius: 15,
+    backgroundColor: '#7c3aed',
+    alignItems: 'center',
+    justifyContent: 'center',
+    zIndex: 30,
+    elevation: 6,
+  },
 });

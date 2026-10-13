@@ -5,9 +5,9 @@
  * Rich Krios styling Ã¢â‚¬â€ edge shine, gradients, glassmorphism
  */
 
-import React, { useState, useEffect, useCallback, useRef } from 'react';
+import React, { useState, useEffect, useCallback, useRef, useMemo } from 'react';
 import {
-  View, Text, TextInput, TouchableOpacity,
+  View, Text, TextInput, TouchableOpacity, Alert,
   StyleSheet, RefreshControl, Pressable,
   Dimensions, Platform, StatusBar, Modal, FlatList, Image,
   KeyboardAvoidingView, Keyboard, InteractionManager,
@@ -17,6 +17,7 @@ import Animated, { FadeInDown } from 'react-native-reanimated';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useRouter, useFocusEffect } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
+import { usePreventScreenCapture } from 'expo-screen-capture';
 import { LinearGradient } from 'expo-linear-gradient';
 import { useTheme } from '../../context/ThemeContext';
 import { useAuth } from '../../context/AuthContext';
@@ -25,6 +26,80 @@ import messageService from '../../services/messageService';
 import api from '../../services/api';
 import { LocalConversation } from '../../services/sqliteService';
 import ConversationCard from '../../components/messaging/ConversationCard';
+import RoomRow from '../../components/messaging/RoomRow';
+import { RoomService } from '../../services/roomService';
+import syncEngine from '../../services/syncEngine';
+
+/**
+ * One entry in the unified messages list. Rooms and 1:1 chats share a single
+ * FlashList so search, ordering and empty-state behaviour all apply to both
+ * instead of rooms looking bolted on as a separate section.
+ */
+type ListRow =
+  | { kind: 'dm'; key: string; conversation: LocalConversation; sortAt: number }
+  | {
+      kind: 'room';
+      key: string;
+      roomId: string;
+      ownerId: string;
+      name: string;
+      membershipStatus: string | null;
+      memberCount: number;
+      onlineCount: number | null;
+      roomDp: string | null;
+      /** Latest room chat line, mirroring what a DM row shows. */
+      lastMessage: string | null;
+      lastMessageAt: number | null;
+      isPinned: boolean;
+      isMuted: boolean;
+      unreadCount: number;
+      sortAt: number;
+    };
+
+type RoomListRow = Extract<ListRow, { kind: 'room' }>;
+type AvatarPreview = { kind: 'dm' | 'room'; name: string; uri: string | null };
+type TypingPerson = { id: string; username: string; avatar: string | null; at: number };
+
+function AvatarPreviewCaptureGuard() {
+  usePreventScreenCapture('messages-dm-avatar-preview');
+  return null;
+}
+
+/**
+ * Maps an API room to its list row. Used by both the initial load and the socket
+ * refresh, so the two can never drift into producing different shapes.
+ */
+function toRoomRow(r: any): RoomListRow {
+  const last = r.lastMessage || null;
+  // Fall back to a media label if the message is an uncaptioned attachment, exactly
+  // as the backend does for DM previews.
+  const previewText = last
+    ? last.content?.trim() || (last.mediaType === 'image' ? 'Sent a photo' : last.mediaUrl ? 'Sent a document' : '')
+    : null;
+
+  return {
+    kind: 'room',
+    key: `room-${r.id}`,
+    roomId: r.id,
+    ownerId: r.ownerId,
+    name: r.name,
+    membershipStatus: r.viewerMembershipStatus ?? r.userRole ?? null,
+    // The backend `members` array excludes the owner, so the true count is +1.
+    memberCount: (Array.isArray(r.members) ? r.members.length : 0) + 1,
+    onlineCount: typeof r.onlineCount === 'number' ? r.onlineCount : null,
+    roomDp: r.roomDp || null,
+    lastMessage: previewText,
+    lastMessageAt: last?.createdAt ? new Date(last.createdAt).getTime() : null,
+    isPinned: r.viewerIsPinned === true,
+    isMuted: r.viewerIsMuted === true,
+    unreadCount: typeof r.unreadCount === 'number' ? r.unreadCount : 0,
+    // Rooms with no messages sort to the bottom via the room's own update time,
+    // so a brand-new room does not jump above an active conversation.
+    sortAt: last?.createdAt
+      ? new Date(last.createdAt).getTime()
+      : new Date(r.updatedAt || r.createdAt || 0).getTime(),
+  };
+}
 import ConfirmationModal from '../../components/ConfirmationModal';
 const { height: H } = Dimensions.get('window');
 const primary   = '#6366f1';
@@ -49,6 +124,19 @@ export default function MessagesScreen() {
 
   // Ã¢â€â‚¬Ã¢â€â‚¬ State Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬
   const [conversations, setConversations] = useState<LocalConversation[]>([]);
+  /**
+   * Rooms the user belongs to, plus rooms they have requested to join. Non-members
+   * are never included: Discover is the only place a room is visible before
+   * joining, per the product rule that a room you are not in stays hidden.
+   */
+  const [roomRows, setRoomRows] = useState<RoomListRow[]>([]);
+  const [typingByRoom, setTypingByRoom] = useState<Record<string, TypingPerson[]>>({});
+  const [typingFriends, setTypingFriends] = useState<Record<string, number>>({});
+  const roomRowsRef = useRef(roomRows);
+  roomRowsRef.current = roomRows;
+  const isMessagesScreenFocusedRef = useRef(false);
+  const joinedTypingRoomsRef = useRef<Set<string>>(new Set());
+  const [avatarPreview, setAvatarPreview] = useState<AvatarPreview | null>(null);
   const [search, setSearch] = useState('');
   const [searchFocused, setSearchFocused] = useState(false);
   const [searchResults, setSearchResults] = useState<LocalConversation[]>([]);
@@ -60,8 +148,12 @@ export default function MessagesScreen() {
   const [removeModalVisible, setRemoveModalVisible] = useState(false);
   const [removeTarget, setRemoveTarget] = useState<LocalConversation | null>(null);
   const [conversationActionTarget, setConversationActionTarget] = useState<LocalConversation | null>(null);
+  const [roomActionTarget, setRoomActionTarget] = useState<RoomListRow | null>(null);
+  const [roomRemovalTarget, setRoomRemovalTarget] = useState<RoomListRow | null>(null);
   const [preferenceSaving, setPreferenceSaving] = useState(false);
+  const [roomPreferenceSaving, setRoomPreferenceSaving] = useState(false);
   const [keyboardHeight, setKeyboardHeight] = useState(0);
+  const roomRefreshRequestRef = useRef(0);
 
   // Keyboard listeners for perfect modal input handling
   useEffect(() => {
@@ -89,18 +181,58 @@ export default function MessagesScreen() {
   }, []);
   
 
-  // Also re-register when screen comes into focus
   useFocusEffect(
     useCallback(() => {
-      const handle = InteractionManager.runAfterInteractions(() => {
-        setOpenAIChat(() => router.push('/(home)/ai-chat'));
-        setOpenAddTask(openAddFriend);
-      });
-      return () => handle.cancel();
+      setOpenAIChat(() => router.push('/(home)/ai-chat'));
+      setOpenAddTask(openAddFriend);
+      return undefined;
     }, [openAddFriend, setOpenAIChat, setOpenAddTask, router])
   );
 
   // Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬ Load data Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬
+  const refreshRooms = useCallback(async () => {
+    const requestId = ++roomRefreshRequestRef.current;
+    try {
+      const rooms = await RoomService.getRooms();
+      if (requestId === roomRefreshRequestRef.current) {
+        setRoomRows(rooms.map(toRoomRow));
+      }
+    } catch (err) {
+      console.warn('[Messages] room refresh failed:', err);
+    }
+  }, []);
+
+  const syncTypingRoomSubscriptions = useCallback((rows: RoomListRow[]) => {
+    const nextIds = new Set(
+      rows
+        .filter(row => row.membershipStatus !== 'pending')
+        .map(row => row.roomId)
+        .filter(Boolean),
+    );
+    for (const roomId of joinedTypingRoomsRef.current) {
+      if (!nextIds.has(roomId)) syncEngine.leaveRoom(roomId);
+    }
+    for (const roomId of nextIds) {
+      if (!joinedTypingRoomsRef.current.has(roomId)) syncEngine.joinRoom(roomId);
+    }
+    joinedTypingRoomsRef.current = nextIds;
+  }, []);
+
+  useFocusEffect(useCallback(() => {
+    isMessagesScreenFocusedRef.current = true;
+    syncTypingRoomSubscriptions(roomRowsRef.current);
+    return () => {
+      isMessagesScreenFocusedRef.current = false;
+      syncTypingRoomSubscriptions([]);
+    };
+  }, [syncTypingRoomSubscriptions]));
+
+  useEffect(() => {
+    if (isMessagesScreenFocusedRef.current) {
+      syncTypingRoomSubscriptions(roomRows);
+    }
+  }, [roomRows, syncTypingRoomSubscriptions]);
+
   const loadData = useCallback(async (silent = false) => {
     try {
       if (user?.id) {
@@ -109,12 +241,16 @@ export default function MessagesScreen() {
       const convs = await messageService.getConversations();
       console.log('[Messages] Loaded conversations:', convs.length);
       setConversations(convs);
+
+      // Rooms load independently of conversations: a room failure must not blank
+      // the chat list, so it is caught on its own and leaves the rows unchanged.
+      await refreshRooms();
     } catch (e) {
       console.warn('[Messages] loadData error:', e);
     } finally {
       if (!silent) setLoading(false);
     }
-  }, [user?.id]);
+  }, [user?.id, refreshRooms]);
 
   // Initial load
   useEffect(() => { loadData(); }, [loadData]);
@@ -172,11 +308,76 @@ export default function MessagesScreen() {
       });
     };
 
+    const handleDmTyping = (data: { userId?: string; isTyping?: boolean }) => {
+      if (!data?.userId) return;
+      setTypingFriends(previous => {
+        if (data.isTyping) return { ...previous, [data.userId!]: Date.now() };
+        const next = { ...previous };
+        delete next[data.userId!];
+        return next;
+      });
+    };
+
+    const handleRoomTyping = (data: {
+      roomId?: string;
+      userId?: string;
+      username?: string;
+      avatar?: string | null;
+      isTyping?: boolean;
+    }) => {
+      if (!data?.roomId || !data.userId || data.userId === user?.id) return;
+      setTypingByRoom(previous => {
+        const current = previous[data.roomId!] || [];
+        const next = current.filter(person => person.id !== data.userId);
+        if (data.isTyping) {
+          next.push({
+            id: data.userId!,
+            username: data.username || 'Member',
+            avatar: data.avatar || null,
+            at: Date.now(),
+          });
+        }
+        return { ...previous, [data.roomId!]: next };
+      });
+    };
+
+    const typingExpiry = setInterval(() => {
+      const cutoff = Date.now() - 6000;
+      setTypingFriends(previous => {
+        const active = Object.entries(previous).filter(([, at]) => at > cutoff);
+        return active.length === Object.keys(previous).length
+          ? previous
+          : Object.fromEntries(active);
+      });
+      setTypingByRoom(previous => {
+        let changed = false;
+        const next: Record<string, TypingPerson[]> = {};
+        for (const [roomId, people] of Object.entries(previous)) {
+          const active = people.filter(person => person.at > cutoff);
+          if (active.length !== people.length) changed = true;
+          if (active.length) next[roomId] = active;
+        }
+        return changed ? next : previous;
+      });
+    }, 3000);
+
     const unsubs: (() => void)[] = [];
     unsubs.push(messageService.on('conversation:list', debouncedRefresh));
     unsubs.push(messageService.on('message:new', debouncedRefresh));
     unsubs.push(messageService.on('presence:changed', handleOnlineStatus));
     unsubs.push(messageService.on('presence:bulk', handleOnlineUsers));
+    unsubs.push(messageService.on('typing:changed', handleDmTyping));
+
+    // Room chat events come from syncEngine, not messageService. Keep the row
+    // preview, unread count and cross-room ordering in sync while this screen is
+    // mounted underneath another route.
+    unsubs.push(syncEngine.on('room:created', refreshRooms));
+    unsubs.push(syncEngine.on('room:updated', refreshRooms));
+    unsubs.push(syncEngine.on('member:joined', refreshRooms));
+    unsubs.push(syncEngine.on('member:left', refreshRooms));
+    unsubs.push(syncEngine.on('chat:message', refreshRooms));
+    unsubs.push(syncEngine.on('chat:read', refreshRooms));
+    unsubs.push(syncEngine.on('chat:typing', handleRoomTyping));
     
     // Handle friend removal - immediately remove conversation from list
     unsubs.push(messageService.on('friend_removed', (payload: { friendId: string; initiatedByMe: boolean }) => {
@@ -192,9 +393,10 @@ export default function MessagesScreen() {
     
     return () => {
       if (debounceTimer) clearTimeout(debounceTimer);
+      clearInterval(typingExpiry);
       unsubs.forEach(u => u());
     };
-  }, [loadData]);
+  }, [loadData, refreshRooms, user?.id]);
 
   const onRefresh = useCallback(async () => {
     setRefreshing(true);
@@ -268,6 +470,28 @@ export default function MessagesScreen() {
     });
   }, [router]);
 
+  /**
+   * Opening a room goes straight to its chat, so the user never has to enter the
+   * rooms screen first. A pending request opens the room page instead: they
+   * cannot read or post until approved, and that page explains why.
+   */
+  const goToRoom = useCallback((row: RoomListRow) => {
+    const isPending = row.membershipStatus === 'pending';
+    if (!isPending) {
+      setRoomRows(previous => previous.map(room =>
+        room.roomId === row.roomId ? { ...room, unreadCount: 0 } : room,
+      ));
+    }
+    router.push({
+      pathname: isPending ? '/(home)/room-detail' : '/(home)/room-chat',
+      params: {
+        roomId: row.roomId,
+        roomName: row.name,
+        roomDp: row.roomDp || '',
+      },
+    });
+  }, [router]);
+
   // Ã¢â€â‚¬Ã¢â€â‚¬ Delete with warning + actual API call Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬
   const handleDelete = useCallback((conv: LocalConversation) => {
     setRemoveTarget(conv);
@@ -278,9 +502,36 @@ export default function MessagesScreen() {
   const filtered = (search.trim() ? searchResults : conversations)
 
   const pinnedConversations = conversations.filter(conversation => conversation.is_pinned === 1)
+  const pinnedRoomRows = roomRows.filter(room => room.isPinned)
   const recentConversations = conversations.filter(conversation => conversation.is_pinned !== 1)
   const displayedConversations = search.trim() ? filtered : recentConversations;
   const totalUnread = conversations.reduce((s, c) => s + (c.unread_count || 0), 0);
+
+  // Rooms are merged above chats rather than given their own section: the user
+  // treats "where can I message someone" as one list, and a separate block would
+  // not sort or search alongside the chats.
+  const displayedRows: ListRow[] = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    // Searching narrows rooms by name, matching how the chat list filters by
+    // username, so one query covers both kinds.
+    const roomRowsForList = q
+      ? roomRows.filter(r => r.name.toLowerCase().includes(q))
+      : roomRows.filter(r => !r.isPinned);
+
+    const dmRows: ListRow[] = displayedConversations.map((conversation): ListRow => ({
+      kind: 'dm',
+      key: `dm-${conversation.friend_id}`,
+      conversation,
+      // Conversation sync refreshes updated_at even when the last message is old.
+      // Use the timestamp shown in the DM row so stale conversations cannot jump
+      // ahead of rooms with newer messages.
+      sortAt: Number(conversation.last_message_at) || 0,
+    }));
+
+    // Sorted as ONE list. Previously rooms were prepended and always sat above
+    // every chat, which made an active conversation look buried.
+    return [...roomRowsForList, ...dmRows].sort((a, b) => b.sortAt - a.sortAt);
+  }, [roomRows, displayedConversations, search]);
 
   const updateConversationPreference = useCallback(async (preference: 'pinned' | 'muted') => {
     if (!conversationActionTarget || preferenceSaving) return;
@@ -297,10 +548,55 @@ export default function MessagesScreen() {
       await loadData(true);
     } catch (error) {
       console.warn('[Messages] conversation preference update failed:', error);
+      Alert.alert('Could not update conversation', 'Please try again when your connection is available.');
     } finally {
       setPreferenceSaving(false);
     }
   }, [conversationActionTarget, loadData, preferenceSaving]);
+
+  const updateRoomPreference = useCallback(async (preference: 'pinned' | 'muted') => {
+    if (!roomActionTarget || roomPreferenceSaving) return;
+    const nextValue = preference === 'pinned'
+      ? !roomActionTarget.isPinned
+      : !roomActionTarget.isMuted;
+
+    setRoomPreferenceSaving(true);
+    try {
+      await RoomService.updateRoomPreferences(roomActionTarget.roomId, { [preference]: nextValue });
+      setRoomRows(previous => previous.map(room => room.roomId === roomActionTarget.roomId
+        ? preference === 'pinned'
+          ? { ...room, isPinned: nextValue }
+          : { ...room, isMuted: nextValue }
+        : room));
+      setRoomActionTarget(null);
+    } catch (error) {
+      console.warn('[Messages] room preference update failed:', error);
+      Alert.alert('Could not update room', 'Please try again when your connection is available.');
+    } finally {
+      setRoomPreferenceSaving(false);
+    }
+  }, [roomActionTarget, roomPreferenceSaving]);
+
+  const removeRoom = useCallback(async () => {
+    const target = roomRemovalTarget;
+    if (!target) return;
+    setRoomRemovalTarget(null);
+    setRoomRows(previous => previous.filter(room => room.roomId !== target.roomId));
+    try {
+      if (target.membershipStatus === 'owner') {
+        await RoomService.deleteRoom(target.roomId);
+      } else {
+        await RoomService.leaveRoom(target.roomId);
+      }
+    } catch (error) {
+      console.warn('[Messages] room removal failed:', error);
+      Alert.alert(
+        target.membershipStatus === 'owner' ? 'Could not delete room' : 'Could not leave room',
+        'Please try again when your connection is available.',
+      );
+      await loadData(true);
+    }
+  }, [loadData, roomRemovalTarget]);
 
   // Consistent avatar color per user
   const avatarPalette = ['#6366f1','#8b5cf6','#06b6d4','#f59e0b','#22c55e','#ec4899','#f97316'];
@@ -343,13 +639,75 @@ export default function MessagesScreen() {
         }}
       />
 
+      <ConfirmationModal
+        visible={!!roomRemovalTarget}
+        title={roomRemovalTarget?.membershipStatus === 'owner' ? 'Delete room' : 'Leave room'}
+        message={roomRemovalTarget?.membershipStatus === 'owner'
+          ? `Delete ${roomRemovalTarget.name}? This permanently removes the room and its content for every member.`
+          : `Leave ${roomRemovalTarget?.name}? You will lose access to this room and its tasks.`}
+        confirmText={roomRemovalTarget?.membershipStatus === 'owner' ? 'Delete' : 'Leave'}
+        cancelText="Cancel"
+        destructive
+        isDark={isDark}
+        onCancel={() => setRoomRemovalTarget(null)}
+        onConfirm={removeRoom}
+      />
+
+      <Modal
+        visible={!!avatarPreview}
+        transparent
+        animationType="fade"
+        statusBarTranslucent
+        onRequestClose={() => setAvatarPreview(null)}
+      >
+        <Pressable
+          style={[
+            s.avatarPreviewOverlay,
+            { paddingTop: insets.top + 16, paddingBottom: insets.bottom + 16 },
+          ]}
+          onPress={() => setAvatarPreview(null)}
+          accessibilityRole="button"
+          accessibilityLabel="Close profile photo preview"
+        >
+          {Platform.OS !== 'web' && avatarPreview?.kind === 'dm' && <AvatarPreviewCaptureGuard />}
+          <TouchableOpacity
+            style={[s.avatarPreviewClose, { top: insets.top + 12 }]}
+            onPress={() => setAvatarPreview(null)}
+            hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+            accessibilityRole="button"
+            accessibilityLabel="Close profile photo"
+          >
+            <Ionicons name="close" size={24} color="#fff" />
+          </TouchableOpacity>
+          <Text style={[s.avatarPreviewTitle, { top: insets.top + 16 }]} numberOfLines={1}>
+            {avatarPreview?.name || 'Profile photo'}
+          </Text>
+          {avatarPreview?.uri ? (
+            <Image
+              source={{ uri: avatarPreview.uri }}
+              style={s.avatarPreviewImage}
+              resizeMode="contain"
+              accessibilityLabel={`${avatarPreview.name} profile photo`}
+            />
+          ) : (
+            <View style={s.avatarPreviewEmpty}>
+              <Ionicons name="person-circle-outline" size={76} color="rgba(255,255,255,0.55)" />
+              <Text style={s.avatarPreviewEmptyText}>No profile photo</Text>
+            </View>
+          )}
+        </Pressable>
+      </Modal>
+
       <Modal
         transparent
         animationType="fade"
         visible={!!conversationActionTarget}
         onRequestClose={() => setConversationActionTarget(null)}
       >
-        <Pressable style={s.actionOverlay} onPress={() => setConversationActionTarget(null)}>
+        <Pressable
+          style={[s.actionOverlay, { paddingBottom: Math.max(insets.bottom, 12) }]}
+          onPress={() => setConversationActionTarget(null)}
+        >
           <Pressable style={[s.actionSheet, { backgroundColor: isDark ? '#161625' : '#ffffff', borderColor: border }]} onPress={() => {}}>
             <Text style={[s.actionTitle, { color: text }]} numberOfLines={1}>{conversationActionTarget?.username}</Text>
             <TouchableOpacity disabled={preferenceSaving} onPress={() => updateConversationPreference('pinned')} style={[s.actionRow, { borderBottomColor: border }]}>
@@ -361,6 +719,33 @@ export default function MessagesScreen() {
               <Text style={[s.actionText, { color: text }]}>{conversationActionTarget?.is_muted === 1 ? 'Unmute notifications' : 'Mute notifications'}</Text>
             </TouchableOpacity>
             <TouchableOpacity onPress={() => setConversationActionTarget(null)} style={s.actionRow}>
+              <Text style={[s.actionCancel, { color: textSub }]}>Cancel</Text>
+            </TouchableOpacity>
+          </Pressable>
+        </Pressable>
+      </Modal>
+
+      <Modal
+        transparent
+        animationType="fade"
+        visible={!!roomActionTarget}
+        onRequestClose={() => setRoomActionTarget(null)}
+      >
+        <Pressable
+          style={[s.actionOverlay, { paddingBottom: Math.max(insets.bottom, 12) }]}
+          onPress={() => setRoomActionTarget(null)}
+        >
+          <Pressable style={[s.actionSheet, { backgroundColor: isDark ? '#161625' : '#ffffff', borderColor: border }]} onPress={() => {}}>
+            <Text style={[s.actionTitle, { color: text }]} numberOfLines={1}>{roomActionTarget?.name}</Text>
+            <TouchableOpacity disabled={roomPreferenceSaving} onPress={() => updateRoomPreference('pinned')} style={[s.actionRow, { borderBottomColor: border }]}>
+              <Ionicons name={roomActionTarget?.isPinned ? 'pin-outline' : 'pin'} size={20} color={primary} />
+              <Text style={[s.actionText, { color: text }]}>{roomActionTarget?.isPinned ? 'Unpin room' : 'Pin room'}</Text>
+            </TouchableOpacity>
+            <TouchableOpacity disabled={roomPreferenceSaving} onPress={() => updateRoomPreference('muted')} style={[s.actionRow, { borderBottomColor: border }]}>
+              <Ionicons name={roomActionTarget?.isMuted ? 'notifications-outline' : 'notifications-off-outline'} size={20} color={primary} />
+              <Text style={[s.actionText, { color: text }]}>{roomActionTarget?.isMuted ? 'Unmute notifications' : 'Mute notifications'}</Text>
+            </TouchableOpacity>
+            <TouchableOpacity onPress={() => setRoomActionTarget(null)} style={s.actionRow}>
               <Text style={[s.actionCancel, { color: textSub }]}>Cancel</Text>
             </TouchableOpacity>
           </Pressable>
@@ -420,7 +805,7 @@ export default function MessagesScreen() {
 
       {/* Ã¢â€â‚¬Ã¢â€â‚¬ Scrollable content (starts below absolute header) Ã¢â€â‚¬Ã¢â€â‚¬ */}
       <AnimatedFlashList
-        data={loading ? [] : displayedConversations}
+        data={loading ? [] : displayedRows}
         estimatedItemSize={76}
         showsVerticalScrollIndicator={false}
         contentContainerStyle={{ paddingBottom: insets.bottom + 120 }}
@@ -432,7 +817,7 @@ export default function MessagesScreen() {
         }
         ListHeaderComponent={
           <View>
-            {!search && conversations.some(c => c.is_online === 1) ? (
+            {!search && !loading && conversations.some(c => c.is_online === 1) ? (
               <View style={s.onlineAvatarsRow}>
                 {conversations.filter(c => c.is_online === 1).slice(0, 5).map((c) => {
                   const initials = (c.username || '?').slice(0, 1).toUpperCase();
@@ -440,7 +825,7 @@ export default function MessagesScreen() {
                   return (
                     <TouchableOpacity
                       key={`online-${c.friend_id}`}
-                      onPress={() => goToChat(c)}
+                      onPress={() => setAvatarPreview({ kind: 'dm', name: c.username || 'Friend', uri: c.avatar || null })}
                       activeOpacity={0.8}
                       style={[
                         s.onlineAvatar,
@@ -449,6 +834,8 @@ export default function MessagesScreen() {
                           borderColor: bg,
                         },
                       ]}
+                      accessibilityRole="button"
+                      accessibilityLabel={`View ${c.username || 'friend'} profile photo`}
                     >
                       {c.avatar ? (
                         <Image source={{ uri: c.avatar }} style={s.onlineAvatarImg} />
@@ -459,7 +846,7 @@ export default function MessagesScreen() {
                   );
                 })}
               </View>
-            ) : (
+            ) : !search && !loading && conversations.length === 0 ? (
               <TouchableOpacity onPress={openAddFriend} activeOpacity={0.85} style={[s.startConversationCard, { borderColor: border }]}>
                 <LinearGradient colors={['rgba(99,102,241,0.25)', 'rgba(139,92,246,0.08)']} style={s.startConversationIcon}>
                   <Ionicons name="add" size={20} color="#a78bfa" />
@@ -470,7 +857,7 @@ export default function MessagesScreen() {
                 </View>
                 <Ionicons name="chevron-forward" size={18} color={textSub} />
               </TouchableOpacity>
-            )}
+            ) : null}
 
             {!search && pinnedConversations.length > 0 && (
               <View style={s.pinnedSection}>
@@ -484,9 +871,52 @@ export default function MessagesScreen() {
                       key={conversation.friend_id}
                       conversation={conversation}
                       isDark={isDark}
+                      isTyping={Date.now() - (typingFriends[conversation.friend_id] || 0) < 6000}
                       onPress={() => goToChat(conversation)}
+                      onAvatarPress={() => setAvatarPreview({
+                        kind: 'dm',
+                        name: conversation.username || 'Friend',
+                        uri: conversation.avatar || null,
+                      })}
                       onLongPress={() => setConversationActionTarget(conversation)}
                       onDelete={() => handleDelete(conversation)}
+                    />
+                  ))}
+                </View>
+              </View>
+            )}
+
+            {!search && pinnedRoomRows.length > 0 && (
+              <View style={s.pinnedSection}>
+                <View style={s.referenceSectionRow}>
+                  <Text style={[s.referenceSectionLabel, { color: textSub }]}>PINNED ROOMS</Text>
+                  <Text style={[s.referenceSectionLink, { color: primary }]}>{pinnedRoomRows.length} pinned</Text>
+                </View>
+                <View style={s.pinnedList}>
+                  {pinnedRoomRows.map(room => (
+                    <RoomRow
+                      key={room.key}
+                      roomId={room.roomId}
+                      name={room.name}
+                      membershipStatus={room.membershipStatus}
+                      memberCount={room.memberCount}
+                      onlineCount={room.onlineCount}
+                      roomDp={room.roomDp}
+                      lastMessage={room.lastMessage}
+                      lastMessageAt={room.lastMessageAt}
+                      isPinned={room.isPinned}
+                      isMuted={room.isMuted}
+                      unreadCount={room.unreadCount}
+                      typingUsers={typingByRoom[room.roomId] || []}
+                      isDark={isDark}
+                      onPress={() => goToRoom(room)}
+                      onAvatarPress={() => setAvatarPreview({
+                        kind: 'room',
+                        name: room.name || 'Room',
+                        uri: room.roomDp || null,
+                      })}
+                      onLongPress={room.membershipStatus === 'pending' ? undefined : () => setRoomActionTarget(room)}
+                      onDelete={room.membershipStatus === 'pending' ? undefined : () => setRoomRemovalTarget(room)}
                     />
                   ))}
                 </View>
@@ -506,16 +936,48 @@ export default function MessagesScreen() {
             </View>
           </View>
         }
-        renderItem={({ item, index }: { item: any, index: number }) => (
-          <Animated.View>
-            <ConversationCard
-              conversation={item}
-              onPress={() => goToChat(item)}
-              onLongPress={() => setConversationActionTarget(item)}
-              onDelete={() => handleDelete(item)}
+        renderItem={({ item }: { item: ListRow }) => (
+          item.kind === 'room' ? (
+            <RoomRow
+              roomId={item.roomId}
+              name={item.name}
+              membershipStatus={item.membershipStatus}
+              memberCount={item.memberCount}
+              onlineCount={item.onlineCount}
+              roomDp={item.roomDp}
+              lastMessage={item.lastMessage}
+              lastMessageAt={item.lastMessageAt}
+              isPinned={item.isPinned}
+              isMuted={item.isMuted}
+              unreadCount={item.unreadCount}
+              typingUsers={typingByRoom[item.roomId] || []}
               isDark={isDark}
+              onPress={() => goToRoom(item)}
+              onAvatarPress={() => setAvatarPreview({
+                kind: 'room',
+                name: item.name || 'Room',
+                uri: item.roomDp || null,
+              })}
+              onLongPress={item.membershipStatus === 'pending' ? undefined : () => setRoomActionTarget(item)}
+              onDelete={item.membershipStatus === 'pending' ? undefined : () => setRoomRemovalTarget(item)}
             />
-          </Animated.View>
+          ) : (
+            <Animated.View>
+              <ConversationCard
+                conversation={item.conversation}
+                isTyping={Date.now() - (typingFriends[item.conversation.friend_id] || 0) < 6000}
+                onPress={() => goToChat(item.conversation)}
+                onAvatarPress={() => setAvatarPreview({
+                  kind: 'dm',
+                  name: item.conversation.username || 'Friend',
+                  uri: item.conversation.avatar || null,
+                })}
+                onLongPress={() => setConversationActionTarget(item.conversation)}
+                onDelete={() => handleDelete(item.conversation)}
+                isDark={isDark}
+              />
+            </Animated.View>
+          )
         )}
         ListEmptyComponent={
           <View style={s.emptyWrap}>
@@ -528,8 +990,8 @@ export default function MessagesScreen() {
                 <LinearGradient colors={['rgba(99,102,241,0.12)', 'rgba(139,92,246,0.07)']} style={[s.emptyIcon, { borderColor: `${primary}33` }]}>
                   <Ionicons name="chatbubbles-outline" size={34} color={primary} />
                 </LinearGradient>
-                <Text style={[s.emptyTitle, { color: text }]}>{search ? 'No conversations found' : 'No messages yet'}</Text>
-                <Text style={[s.emptySub, { color: textSub }]}>{search ? 'Try a different name' : 'Add friends to start chatting'}</Text>
+<Text style={[s.emptyTitle, { color: text }]}>{search ? 'No conversations found' : 'No messages yet'}</Text>
+              <Text style={[s.emptySub, { color: textSub }]}>{search ? 'Try a different name' : 'Add friends, or join a room to start chatting'}</Text>
                 {!search && (
                   <TouchableOpacity style={{ borderRadius: 22, overflow: 'hidden', marginTop: 8 }} onPress={() => setAddFriendModalVisible(true)}>
                     <LinearGradient colors={[primary, accent]} start={{ x: 0, y: 0 }} end={{ x: 1, y: 0 }} style={s.emptyBtn}>
@@ -663,20 +1125,20 @@ const s = StyleSheet.create({
    startConversationCopy: { flex: 1 },
    startConversationTitle: { fontSize: 16, fontWeight: '700', marginBottom: 3 },
    startConversationSub: { fontSize: 13 },
-  pinnedSection: { marginBottom: 18 },
+  pinnedSection: { marginBottom: 4 },
   referenceSectionRow: { alignItems: 'center', flexDirection: 'row', justifyContent: 'space-between', paddingHorizontal: 20, paddingBottom: 10 },
   referenceSectionLabel: { fontSize: 12, fontWeight: '800', letterSpacing: 1.1 },
   referenceSectionLink: { fontSize: 13, fontWeight: '700' },
-  pinnedList: { marginHorizontal: 20 },
+  pinnedList: { marginHorizontal: 0 },
   onlineAvatarsRow: { flexDirection: 'row', alignItems: 'center', gap: 6, marginHorizontal: 20, paddingVertical: 4 },
-  onlineAvatar: { width: 32, height: 32, borderRadius: 16, alignItems: 'center', justifyContent: 'center', overflow: 'hidden', borderWidth: 1.5 },
-  onlineAvatarImg: { width: '100%', height: '100%', borderRadius: 14 },
+  onlineAvatar: { width: 44, height: 44, borderRadius: 22, alignItems: 'center', justifyContent: 'center', overflow: 'hidden', borderWidth: 1.5 },
+  onlineAvatarImg: { width: '100%', height: '100%', borderRadius: 20 },
   onlineAvatarText: { fontSize: 12, fontWeight: '700' },
   badge: { paddingHorizontal: 8, paddingVertical: 3, borderRadius: 12 },
   badgeTxt: { color: '#fff', fontSize: 11, fontWeight: '700' },
-  chatContainer: { paddingTop: 8 },
+  chatContainer: { paddingTop: 0 },
   // Section
-  sectionRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingHorizontal: 20, paddingTop: 14, paddingBottom: 6 },
+  sectionRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingHorizontal: 20, paddingTop: 4, paddingBottom: 6 },
   sectionLabel: { fontSize: 11, fontWeight: '700', textTransform: 'uppercase', letterSpacing: 1 },
   // Skeleton
   skeleton: { height: 70, borderRadius: 18, marginHorizontal: 16, marginBottom: 10 },
@@ -688,6 +1150,12 @@ const s = StyleSheet.create({
   emptyBtn: { flexDirection: 'row', alignItems: 'center', gap: 8, paddingHorizontal: 24, paddingVertical: 12 },
   emptyBtnTxt: { color: '#fff', fontSize: 14, fontWeight: '700' },
   // Modal
+  avatarPreviewOverlay: { flex: 1, alignItems: 'center', justifyContent: 'center', backgroundColor: 'rgba(0,0,0,0.96)' },
+  avatarPreviewTitle: { color: '#fff', fontSize: 16, fontWeight: '700', maxWidth: '75%', position: 'absolute', textAlign: 'center' },
+  avatarPreviewImage: { width: '100%', height: '76%' },
+  avatarPreviewEmpty: { alignItems: 'center', justifyContent: 'center', gap: 12, minHeight: 220 },
+  avatarPreviewEmptyText: { color: 'rgba(255,255,255,0.72)', fontSize: 16, fontWeight: '600' },
+  avatarPreviewClose: { position: 'absolute', right: 18, zIndex: 2, width: 44, height: 44, borderRadius: 22, alignItems: 'center', justifyContent: 'center', backgroundColor: 'rgba(255,255,255,0.16)' },
   modalOverlay: { flex: 1, justifyContent: 'flex-end' },
   modalContent: { borderTopLeftRadius: 28, borderTopRightRadius: 28, maxHeight: H * 0.85, paddingTop: 0, overflow: 'hidden' },
   modalHeader: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingHorizontal: 20, paddingVertical: 14, borderBottomWidth: StyleSheet.hairlineWidth },
@@ -710,10 +1178,3 @@ const s = StyleSheet.create({
   actionText: { fontSize: 16, fontWeight: '600' },
   actionCancel: { fontSize: 16, fontWeight: '700', textAlign: 'center', width: '100%' },
 });
-
-
-
-
-
-
-

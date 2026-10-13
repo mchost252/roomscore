@@ -3,6 +3,8 @@ const router = express.Router();
 const { prisma } = require('../config/database');
 const { protect } = require('../middleware/auth');
 const logger = require('../utils/logger');
+const { recordDailyActivity } = require('../utils/streak');
+const { evaluateAndUnlock } = require('../services/trophyService');
 
 // All routes are mounted at /api/me and require auth.
 
@@ -45,7 +47,15 @@ router.post('/focus-sessions/:id/complete', protect, async (req, res, next) => {
     if (!existing) {
       return res.status(404).json({ success: false, message: 'Session not found' });
     }
-    // 1 XP per focused minute, minimum 5
+    if (existing.status === 'COMPLETED') {
+      return res.json({
+        success: true,
+        reward: existing.reward || 0,
+        session: { ...existing, _id: existing.id },
+        alreadyCompleted: true,
+      });
+    }
+
     const reward = Math.max(5, Number(existing.durationMinutes) || 0);
     const node = await prisma.focusSession.update({
       where: { id: existing.id },
@@ -55,7 +65,48 @@ router.post('/focus-sessions/:id/complete', protect, async (req, res, next) => {
         reward,
       },
     });
-    res.json({ success: true, reward, session: { ...node, _id: node.id } });
+
+    await prisma.user.update({
+      where: { id: req.user.id },
+      data: {
+        xp: { increment: reward },
+        lastActive: new Date(),
+      },
+    });
+
+    const streakResult = await recordDailyActivity({
+      userId: req.user.id,
+      timezone: req.user.timezone || 'UTC',
+      occurredAt: node.completedAt,
+    });
+
+    const io = req.app.get('io');
+    if (streakResult?.changed) {
+      io?.to(`user:${req.user.id}`).emit('streak:updated', {
+        userId: req.user.id,
+        streak: streakResult.streak,
+        longestStreak: streakResult.longestStreak,
+        streakChanged: true,
+        activityDate: streakResult.activityDate,
+        activityType: 'focus_session',
+        sessionId: node.id,
+        taskId: node.taskId,
+        taskTitle: node.taskTitle,
+        points: reward,
+      });
+    }
+
+    evaluateAndUnlock(req.user.id).catch(() => {
+      logger.error('Trophy evaluation failed');
+    });
+
+    res.json({
+      success: true,
+      reward,
+      session: { ...node, _id: node.id },
+      streak: streakResult?.streak ?? req.user.streak ?? 0,
+      streakChanged: streakResult?.changed === true,
+    });
   } catch (error) {
     next(error);
   }

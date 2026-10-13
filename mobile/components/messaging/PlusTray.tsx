@@ -31,19 +31,19 @@ interface TrayItem {
   color: string;
 }
 
+// Only the two attachment kinds the message schema actually stores. Camera,
+// Location and Contact were listed here but had no handling anywhere, so they
+// were dead tiles; Camera is still reachable from the photo sheet.
 const TRAY_ITEMS: TrayItem[] = [
-  { icon: 'image',         label: 'Gallery',  type: 'gallery',  color: '#8b5cf6' },
-  { icon: 'camera',        label: 'Camera',   type: 'camera',   color: '#6366f1' },
-  { icon: 'document-text', label: 'File',     type: 'file',     color: '#06b6d4' },
-  { icon: 'location',      label: 'Location', type: 'location', color: '#f97316' },
-  { icon: 'person',        label: 'Contact',  type: 'contact',  color: '#ec4899' },
+  { icon: 'image',         label: 'Photo',     type: 'photo', color: '#8b5cf6' },
+  { icon: 'document-text', label: 'Document',  type: 'file',  color: '#06b6d4' },
 ];
 
 /**
  * Fixed height so the composer's onLayout reports a stable value and the chat's
  * bottom padding resolves in one step.
  */
-export const PLUS_TRAY_HEIGHT = 98;
+export const PLUS_TRAY_HEIGHT = 84;
 
 function PlusTray({ visible, onSelect, tone = 'default' }: PlusTrayProps) {
   const { isDark } = useTheme();
@@ -93,7 +93,10 @@ const styles = StyleSheet.create({
     height: PLUS_TRAY_HEIGHT,
     flexDirection: 'row',
     alignItems: 'center',
-    justifyContent: 'space-between',
+    // Two tiles: center them instead of spreading them to both edges, which
+    // left a wide empty gap between them.
+    justifyContent: 'center',
+    gap: 44,
     paddingHorizontal: 8,
     paddingTop: 10,
     marginTop: 8,
@@ -102,7 +105,7 @@ const styles = StyleSheet.create({
     borderTopWidth: StyleSheet.hairlineWidth,
   },
   itemWrap: {
-    flex: 1,
+    alignItems: 'center',
   },
   item: {
     alignItems: 'center',

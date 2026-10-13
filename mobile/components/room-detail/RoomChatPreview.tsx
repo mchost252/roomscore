@@ -14,8 +14,10 @@
 import React, { useState, useEffect, useCallback, memo } from 'react';
 import { View, Text, StyleSheet, TouchableOpacity } from 'react-native';
 import { Image as ExpoImage } from 'expo-image';
+import { useFocusEffect } from 'expo-router';
 import { useTheme } from '../../context/ThemeContext';
 import { RoomService, RoomChatMessage } from '../../services/roomService';
+import syncEngine from '../../services/syncEngine';
 import { API_BASE_URL } from '../../constants/config';
 
 const getFullImageUrl = (url?: string | null) => {
@@ -45,20 +47,43 @@ interface Props {
   roomId: string;
   currentUserId?: string;
   onSeeAll: () => void;
+  hasUnread?: boolean;
 }
 
-const RoomChatPreview: React.FC<Props> = ({ roomId, currentUserId, onSeeAll }) => {
+const RoomChatPreview: React.FC<Props> = ({ roomId, currentUserId, onSeeAll, hasUnread = false }) => {
   const { isDark } = useTheme();
   const [messages, setMessages] = useState<RoomChatMessage[]>([]);
 
-  useEffect(() => {
-    let active = true;
+  const load = useCallback(() => {
     RoomService.getRoomChat(roomId, { limit: 2 })
-      .then((msgs) => {
-        if (active) setMessages(msgs);
-      })
+      .then((msgs) => setMessages(msgs))
       .catch(() => {});
-    return () => { active = false; };
+  }, [roomId]);
+
+  useEffect(() => { load(); }, [load]);
+
+  // Return from room chat and the preview was still showing the previous two
+  // messages, because the fetch only ran on mount.
+  useFocusEffect(useCallback(() => { load(); }, [load]));
+
+  // Live updates, so the preview keeps pace while the room screen is open.
+  useEffect(() => {
+    syncEngine.joinRoom(roomId);
+    const onMessage = (data: any) => {
+      if (data?.roomId !== roomId || !data?.message) return;
+      setMessages(prev => {
+        const incoming = data.message;
+        if (prev.some(m => m.id === incoming.id)) return prev;
+        return [...prev, incoming].slice(-2);
+      });
+    };
+    const onDeleted = (data: any) => {
+      if (data?.roomId !== roomId || !data?.messageId) return;
+      setMessages(prev => prev.filter(m => m.id !== data.messageId));
+    };
+    const unsubMessage = syncEngine.on('chat:message', onMessage);
+    const unsubDeleted = syncEngine.on('chat:deleted', onDeleted);
+    return () => { unsubMessage(); unsubDeleted(); };
   }, [roomId]);
 
   const handleSeeAll = useCallback(() => {
@@ -75,7 +100,10 @@ const RoomChatPreview: React.FC<Props> = ({ roomId, currentUserId, onSeeAll }) =
       {/* Section Header — same level as "Active Tasks" */}
       <View style={st.sectionHeader}>
         <View style={st.headerLeft}>
-          <Text style={[st.sectionTitle, { color: textColor }]}>Chat</Text>
+          <View style={st.titleWithUnread}>
+            <Text style={[st.sectionTitle, { color: textColor }]}>Chat</Text>
+            {hasUnread && <View style={st.unreadDot} />}
+          </View>
         </View>
         <TouchableOpacity onPress={handleSeeAll} hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}>
           <Text style={st.seeAll}>See all</Text>
@@ -122,7 +150,15 @@ const RoomChatPreview: React.FC<Props> = ({ roomId, currentUserId, onSeeAll }) =
                       style={[st.message, { color: subtextColor }, msg.type === 'system' && st.systemMessage]}
                       numberOfLines={msg.type === 'system' ? undefined : 1}
                     >
-                      {msg.content}
+                      {/* An attachment-only message has no text, so the row
+                          rendered blank. Label the media instead. */}
+                      {msg.content?.trim()
+                        ? msg.content
+                        : msg.mediaType === 'image'
+                          ? '📷 Photo'
+                          : msg.mediaType === 'file'
+                            ? `📎 ${msg.mediaName || 'Document'}`
+                            : ''}
                     </Text>
                   </View>
                 </View>
@@ -156,6 +192,8 @@ const st = StyleSheet.create({
     fontWeight: '700',
     letterSpacing: -0.3,
   },
+  titleWithUnread: { flexDirection: 'row', alignItems: 'center', gap: 7 },
+  unreadDot: { width: 8, height: 8, borderRadius: 4, backgroundColor: '#22d3ee' },
   badge: {
     backgroundColor: '#6366f1',
     borderRadius: 10,

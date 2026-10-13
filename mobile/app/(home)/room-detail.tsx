@@ -31,7 +31,7 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { GestureHandlerRootView } from 'react-native-gesture-handler';
 import { BlurView } from 'expo-blur';
 import { Ionicons } from '@expo/vector-icons';
-import * as Haptics from 'expo-haptics';
+import * as Haptics from '../../utils/haptics';
 
 import { useTheme } from '../../context/ThemeContext';
 import { useToast } from '../../context/ToastContext';
@@ -42,6 +42,7 @@ import { Task } from '../../types/room';
 import { roomStorage } from '../../db/roomDb';
 
 import { useAuth } from '../../context/AuthContext';
+import { useHomeDate } from '../../context/HomeDateContext';
 
 // ── New UI components ───────────────────────────────────────────────────────
 import RoomHeader from '../../components/room-detail/RoomHeader';
@@ -50,6 +51,7 @@ import RoomPulse from '../../components/room-detail/RoomPulse';
 import TaskCard from '../../components/room-detail/TaskCard';
 import { GhostTaskCard } from '../../components/room-detail/VisualEffects';
 import RoomChatPreview from '../../components/room-detail/RoomChatPreview';
+import roomActivityService from '../../services/roomActivityService';
 import { ScoutInterface } from '../../components/ai/ScoutInterface';
 
 // ── Shared modals / sheets (unchanged) ──────────────────────────────────────
@@ -61,6 +63,7 @@ import RoomOnboardingModal from '../../components/room-detail/RoomOnboardingModa
 import TaskCompletionModal from '../../components/TaskCompletionModal';
 import TaskCreationModal from '../../components/TaskCreationModal';
 import RoomSettingsModal from '../../components/RoomSettingsModal';
+import RoomInviteModal from '../../components/rooms/RoomInviteModal';
 import ConfettiCelebration from '../../components/ConfettiCelebration';
 
 import Animated, { 
@@ -100,6 +103,9 @@ const RoomDetailScreen: React.FC = () => {
   const roomId = Array.isArray(roomIdParam) ? roomIdParam[0] : roomIdParam || '';
   const openRequests = Array.isArray(openRequestsParam) ? openRequestsParam[0] : openRequestsParam;
 
+  // Shared day filter (owned by Home) — the room shows the day the user picked.
+  const { selectedDate, setSelectedDate } = useHomeDate();
+
   // ── Data hook (MMKV-first → API → WebSocket) ─────────────────────────────
   const {
     room,
@@ -115,14 +121,14 @@ const RoomDetailScreen: React.FC = () => {
     addTask,
     updateTask,
     updateRoom,
-  } = useRoomDetail(roomId);
+    patchMemberRole,
+  } = useRoomDetail(roomId, selectedDate, user?.id);
 
   // ── Local UI state ────────────────────────────────────────────────────────
   const [showTaskModal, setShowTaskModal] = useState(false);
   const [showSettingsModal, setShowSettingsModal] = useState(false);
   const [showCompletionModal, setShowCompletionModal] = useState(false);
   const [selectedTask, setSelectedTask] = useState<Task | null>(null);
-  const [selectedDate, setSelectedDate] = useState(() => new Date());
   const [showOptionsSheet, setShowOptionsSheet] = useState(false);
   const [optionsTask, setOptionsTask] = useState<Task | null>(null);
   const [showBriefModal, setShowBriefModal] = useState(false);
@@ -132,9 +138,23 @@ const RoomDetailScreen: React.FC = () => {
   const [showOnboarding, setShowOnboarding] = useState(false);
   const [showOnboardingConfetti, setShowOnboardingConfetti] = useState(false);
   const [showMemberHUD, setShowMemberHUD] = useState(false);
+  const [showRoomInviteModal, setShowRoomInviteModal] = useState(false);
   const [showScout, setShowScout] = useState(false);
   const [activeTab, setActiveTab] = useState<'active' | 'pending' | 'spectating'>('active');
   const [openMemberRequests, setOpenMemberRequests] = useState(openRequests === '1');
+  const [unreadTaskIds, setUnreadTaskIds] = useState<Set<string>>(new Set());
+  const [hasUnreadRoomChat, setHasUnreadRoomChat] = useState(false);
+
+  useEffect(() => {
+    const unsubscribeTasks = roomActivityService.subscribeThreads(setUnreadTaskIds);
+    const unsubscribeRooms = roomActivityService.subscribeChat(roomIds => {
+      setHasUnreadRoomChat(roomIds.has(String(roomId)));
+    });
+    return () => {
+      unsubscribeTasks();
+      unsubscribeRooms();
+    };
+  }, [roomId]);
 
   // ── Derived data (PRESERVED) ──────────────────────────────────────────────
   const filteredTasks = useMemo(() => {
@@ -459,12 +479,15 @@ const RoomDetailScreen: React.FC = () => {
     const name = target?.username || 'Member';
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
     await RoomService.updateMemberRole(roomId, targetUserId, role);
+    // Paint the new role immediately; the refetch below is only the
+    // authoritative confirmation. Without this the list lags the action.
+    patchMemberRole(targetUserId, role);
     showToast({
       message: role === 'admin' ? `${name} is now an admin` : `${name} is no longer an admin`,
       type: 'success',
     });
     await refresh();
-  }, [members, roomId, showToast, refresh]);
+  }, [members, roomId, showToast, refresh, patchMemberRole]);
 
   // ═══════════════════════════════════════════════════════════════════════════
   // RENDER
@@ -589,7 +612,7 @@ const RoomDetailScreen: React.FC = () => {
             {(['active', 'pending', 'spectating'] as const).map((tab) => {
               let label = 'Active Tasks';
               let count = activeTaskList.length;
-              if (tab === 'pending') { label = 'Pending'; count = pendingTaskList.length; }
+              if (tab === 'pending') { label = 'Completed'; count = pendingTaskList.length; }
               if (tab === 'spectating') { label = 'Spectating'; count = spectatingTaskList.length; }
               const isActive = activeTab === tab;
               return (
@@ -611,7 +634,7 @@ const RoomDetailScreen: React.FC = () => {
                       style={[
                         styles.tabIndicator,
                         {
-                          width: tab === 'active' ? 82 : tab === 'spectating' ? 78 : 58,
+                          width: tab === 'active' ? 82 : tab === 'spectating' ? 78 : 76,
                           backgroundColor: '#6366f1',
                         },
                       ]}
@@ -642,9 +665,13 @@ const RoomDetailScreen: React.FC = () => {
                       index={i}
                       variant="active"
                       accentColor="#6366f1"
-                      onPress={() => handleTaskPress(task)}
+                      onPress={() => {
+                        roomActivityService.clearTask(task.id);
+                        handleTaskPress(task);
+                      }}
                       onMenuPress={handleTaskMenuPress}
                       onComplete={handleTaskCheckboxPress}
+                      hasUnreadThread={unreadTaskIds.has(String(task.id))}
                     />
                   ))
                 )}
@@ -666,9 +693,13 @@ const RoomDetailScreen: React.FC = () => {
                     index={i}
                     variant="completed"
                     accentColor="#22c55e"
-                    onPress={() => handleTaskPress(task)}
+                    onPress={() => {
+                      roomActivityService.clearTask(task.id);
+                      handleTaskPress(task);
+                    }}
                     onMenuPress={handleTaskMenuPress}
                     onComplete={handleTaskCheckboxPress}
+                    hasUnreadThread={unreadTaskIds.has(String(task.id))}
                   />
                 ))}
               </ScrollView>
@@ -705,7 +736,11 @@ const RoomDetailScreen: React.FC = () => {
         <RoomChatPreview
           roomId={roomId}
           currentUserId={user?.id}
-          onSeeAll={() => router.push({ pathname: '/(home)/room-chat', params: { roomId, roomName: room?.name || 'Room' } })}
+          hasUnread={hasUnreadRoomChat}
+          onSeeAll={() => {
+            roomActivityService.clearChat(roomId);
+            router.push({ pathname: '/(home)/room-chat', params: { roomId, roomName: room?.name || 'Room' } });
+          }}
         />
       </Animated.ScrollView>
 
@@ -746,12 +781,30 @@ const RoomDetailScreen: React.FC = () => {
         members={members}
         tasks={tasks}
         isOwner={isOwner}
+        canManageRequests={canManageRoom}
+        membersCanInvite={room?.membersCanInvite === true}
+        canInviteFriends={canManageRoom || room?.membersCanInvite === true}
+        onAddFriends={() => {
+          setShowMemberHUD(false);
+          setOpenMemberRequests(false);
+          setShowRoomInviteModal(true);
+        }}
         ownerId={room?.ownerId}
         roomId={roomId}
         currentUserId={user?.id}
         initialTab={openMemberRequests ? 'requests' : 'members'}
         onKickMember={handleKickMember}
         onPromoteMember={handlePromoteMember}
+      />
+
+      <RoomInviteModal
+        visible={showRoomInviteModal}
+        roomId={roomId}
+        roomName={room?.name || 'Room'}
+        onClose={() => {
+          setShowRoomInviteModal(false);
+          void refresh();
+        }}
       />
 
       <TaskCreationModal

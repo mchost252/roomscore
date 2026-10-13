@@ -138,6 +138,23 @@ class RoomTaskNodeService {
     }
   }
 
+  /** Remove one node from durable local storage and invalidate its thread cache. */
+  async deleteNode(taskId: string, nodeId: string): Promise<void> {
+    try {
+      const db = await getRoomDb();
+      if (!db || typeof db.runAsync !== 'function') {
+        throw new Error('Room database handle is unavailable');
+      }
+      await db.runAsync(
+        'DELETE FROM room_task_nodes WHERE taskId = ? AND (id = ? OR clientReferenceId = ?)',
+        [taskId, nodeId, nodeId],
+      );
+      this.cache.delete(taskId);
+    } catch (error) {
+      console.error('[RoomTaskNodeService] Failed to delete node:', error);
+    }
+  }
+
   async purgeOldNodes(taskId: string, retentionDays: number = 5): Promise<void> {
     try {
       const db = await getRoomDb();

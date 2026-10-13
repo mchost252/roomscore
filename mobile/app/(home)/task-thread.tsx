@@ -1,14 +1,13 @@
 import React, { useState, useEffect, useRef } from 'react';
 import {
-  View, Text, TouchableOpacity, ScrollView, StyleSheet, StatusBar,
-  TextInput, KeyboardAvoidingView, Platform, Dimensions, Animated, Modal, ActivityIndicator, Keyboard
+  View, Text, TouchableOpacity, StyleSheet, StatusBar,
+  TextInput, KeyboardAvoidingView, Platform, Dimensions, Animated, Modal, ActivityIndicator, Keyboard, Pressable
 } from 'react-native';
 import { useLocalSearchParams, useRouter } from 'expo-router';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
 import { LinearGradient } from 'expo-linear-gradient';
 import AsyncStorage from '@react-native-async-storage/async-storage';
-import { useTheme } from '../../context/ThemeContext';
 import taskService from '../../services/taskService';
 import threadService, { ThreadMessage } from '../../services/threadService';
 import { fetchAINote, AINote } from '../../services/aiNoteService';
@@ -18,44 +17,69 @@ import { TOKEN_KEY } from '../../constants/config';
 const { width: W } = Dimensions.get('window');
 
 type TabKey = 'Overview' | 'Steps' | 'Notes';
-type AIActionKey = 'find' | 'summarize' | 'plan' | 'motivate';
-
-const AI_ACTIONS: Array<{ id: AIActionKey; title: string; modalTitle: string; desc: string; icon: string; color: string }> = [
-  { id: 'find', title: 'Find\nresources', modalTitle: 'Find useful resources', desc: 'Links, tools, and sources', icon: 'search', color: '#38bdf8' },
-  { id: 'summarize', title: 'Summarize\ntask', modalTitle: 'Summarize the task', desc: 'Extract the key ideas', icon: 'book', color: '#a855f7' },
-  { id: 'plan', title: 'Action\nplan', modalTitle: 'Create an action plan', desc: 'Turn it into steps', icon: 'list', color: '#f43f5e' },
-  { id: 'motivate', title: 'Stay\nmotivated', modalTitle: 'Give me momentum', desc: 'Reasons to keep going', icon: 'flame', color: '#f59e0b' },
-];
 
 function notepadKey(taskId: string) {
   return `@krios:taskNotepad:${taskId}`;
 }
 
+function parseClarifications(value?: string): Record<string, string> {
+  if (!value) return {};
+  try {
+    const parsed: unknown = JSON.parse(value);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    return Object.fromEntries(
+      Object.entries(parsed).filter((entry): entry is [string, string] => typeof entry[1] === 'string'),
+    );
+  } catch {
+    return {};
+  }
+}
+
 export default function TaskDetailScreen() {
   const router = useRouter();
   const insets = useSafeAreaInsets();
-  const { colors, isDark } = useTheme();
 
   const params = useLocalSearchParams<{
-    taskId: string; taskTitle: string; taskPriority: string; taskBucket: string; taskCompleted: string;
+    taskId: string; taskTitle: string; taskPriority: string; taskBucket: string; taskType: string; taskCompleted: string; dueDate?: string; clarifications?: string;
   }>();
+  const clarifications = parseClarifications(params.clarifications);
 
   const [activeTab, setActiveTab] = useState<TabKey>('Overview');
   const [token, setToken] = useState<string | null>(null);
+  const [showEdit, setShowEdit] = useState(false);
+  const [editTitle, setEditTitle] = useState('');
+  const [editType, setEditType] = useState<'one-time' | 'daily' | 'custom'>('one-time');
+  const [savingEdit, setSavingEdit] = useState(false);
+
+  const openEdit = () => {
+    setEditTitle(String(params.taskTitle || ''));
+    setShowEdit(true);
+  };
+
+  const saveEdit = async () => {
+    if (!params.taskId || !editTitle.trim()) return;
+    setSavingEdit(true);
+    try {
+      await taskService.updatePersonalTask(String(params.taskId), {
+        title: editTitle.trim(),
+        taskType: editType,
+      });
+      setShowEdit(false);
+    } catch (error) {
+      console.warn('[TaskThread] Edit failed:', error);
+    } finally {
+      setSavingEdit(false);
+    }
+  };
 
   // AI State
   const [aiNote, setAiNote] = useState<AINote | null>(null);
   const [aiLoading, setAiLoading] = useState(false);
-  const [showAiInput, setShowAiInput] = useState(false);
-  const [aiQuery, setAiQuery] = useState('');
-  const [aiResponse, setAiResponse] = useState<{ title: string; content: React.ReactNode } | null>(null);
-  const [isAiThinking, setIsAiThinking] = useState(false);
   const [keyboardHeight, setKeyboardHeight] = useState(0);
 
   // Notes State
   const [notes, setNotes] = useState<ThreadMessage[]>([]);
   const [notepadText, setNotepadText] = useState('');
-  const [noteSelection, setNoteSelection] = useState({ start: 0, end: 0 });
   const [savingNote, setSavingNote] = useState(false);
   const noteSaveTimeout = useRef<NodeJS.Timeout | null>(null);
 
@@ -98,8 +122,10 @@ export default function TaskDetailScreen() {
         const note = await fetchAINote({
           taskId: params.taskId as string,
           taskTitle: params.taskTitle as string,
-          taskType: 'daily',
+          taskType: params.taskType || 'one-time',
           priority: params.taskPriority as string,
+          dueDate: params.dueDate,
+          clarifications,
           token,
           forceRefresh: false,
           notesContext: notepadText,
@@ -148,8 +174,10 @@ export default function TaskDetailScreen() {
       const note = await fetchAINote({
         taskId: params.taskId as string,
         taskTitle: params.taskTitle as string,
-        taskType: 'daily',
+        taskType: params.taskType || 'one-time',
         priority: params.taskPriority as string,
+        dueDate: params.dueDate,
+        clarifications,
         token,
         forceRefresh,
         notesContext: notepadText,
@@ -158,36 +186,6 @@ export default function TaskDetailScreen() {
     } finally {
       setAiLoading(false);
     }
-  };
-
-  const noteContextLine = notepadText.trim()
-    ? `I also considered your note: "${notepadText.trim().slice(0, 140)}${notepadText.trim().length > 140 ? '...' : ''}"`
-    : 'Add notes here and Krios can use them to make the help more personal.';
-
-  const applyNoteFormat = (type: 'list' | 'bold' | 'italic' | 'link') => {
-    const start = Math.max(0, Math.min(noteSelection.start, notepadText.length));
-    const end = Math.max(start, Math.min(noteSelection.end, notepadText.length));
-    const selected = notepadText.slice(start, end);
-    let replacement = '';
-
-    if (type === 'list') {
-      const text = selected || 'List item';
-      replacement = text
-        .split('\n')
-        .map(line => line.trim().startsWith('- ') ? line : `- ${line || 'List item'}`)
-        .join('\n');
-    } else if (type === 'bold') {
-      replacement = `**${selected || 'bold text'}**`;
-    } else if (type === 'italic') {
-      replacement = `*${selected || 'italic text'}*`;
-    } else {
-      replacement = `[${selected || 'title'}](https://)`;
-    }
-
-    const next = `${notepadText.slice(0, start)}${replacement}${notepadText.slice(end)}`;
-    handleNoteChange(next);
-    const cursor = start + replacement.length;
-    setNoteSelection({ start: cursor, end: cursor });
   };
 
   const compactHeaderOpacity = scrollY.interpolate({
@@ -206,158 +204,43 @@ export default function TaskDetailScreen() {
     extrapolate: 'clamp',
   });
 
-  // ── AI Actions Implementation ──
-  const triggerAIAction = async (actionType: string, query?: string) => {
-    setIsAiThinking(true);
-    setAiResponse(null);
-
-    let title = '';
-    let content: React.ReactNode = null;
-    const taskTitle = params.taskTitle || 'this task';
-
-    if (!aiNote) {
-      setIsAiThinking(false);
-      setAiResponse({
-        title: 'Krios needs connection',
-        content: (
-          <Text style={{ color: 'rgba(255,255,255,0.8)', lineHeight: 22 }}>
-            I could not reach the live AI brief for "{taskTitle}". Connect to Krios AI and try again so I can answer from this task instead of giving a generic template.
-          </Text>
-        ),
-      });
-      return;
-    }
-
-    await new Promise(r => setTimeout(r, 650));
-
-    if (actionType === 'find') {
-      title = aiNote.resource ? 'Best resource' : 'Resource direction';
-      content = (
-        <View style={{ gap: 12 }}>
-          <Text style={{ color: 'rgba(255,255,255,0.8)', lineHeight: 22 }}>
-            For "{taskTitle}", I looked at the generated brief and your current notes. {noteContextLine}
-          </Text>
-          {aiNote.resource ? (
-            <View style={styles.resourceCard}>
-               <Ionicons name="link-outline" size={24} color="#fff" />
-               <View style={{ flex: 1 }}>
-                 <Text style={{ color: '#fff', fontWeight: '700' }}>{aiNote.resource.name}</Text>
-                 <Text style={{ color: 'rgba(255,255,255,0.5)', fontSize: 12 }}>{aiNote.resource.description}</Text>
-                 <Text style={{ color: 'rgba(129,140,248,0.8)', fontSize: 11, marginTop: 4 }}>{aiNote.resource.url}</Text>
-               </View>
-            </View>
-          ) : (
-            <View style={styles.resourceCard}>
-              <Ionicons name="search-outline" size={24} color="#fff" />
-              <View style={{ flex: 1 }}>
-                <Text style={{ color: '#fff', fontWeight: '700' }}>Search from the task wording</Text>
-                <Text style={{ color: 'rgba(255,255,255,0.55)', fontSize: 12 }}>
-                  Search the exact phrase "{taskTitle}" plus "examples", "template", or "beginner guide" depending on what you need next.
-                </Text>
-              </View>
-            </View>
-          )}
-        </View>
-      );
-    } else if (actionType === 'summarize') {
-      title = 'Task summary';
-      const summaryItems = aiNote?.milestones?.length
-        ? aiNote.milestones.slice(0, 5).map(m => m.label)
-        : ['Clarify the desired outcome', 'Break it into small visible actions', 'Work in one focused block', 'Review and update your notes'];
-      content = (
-        <View style={{ gap: 10 }}>
-          <Text style={{ color: 'rgba(255,255,255,0.8)', lineHeight: 22 }}>{aiNote.summary}</Text>
-          <Text style={{ color: 'rgba(255,255,255,0.48)', lineHeight: 20 }}>{noteContextLine}</Text>
-          {summaryItems.map((item, i) => (
-             <View key={i} style={{ flexDirection: 'row', alignItems: 'center', gap: 10 }}>
-                <Ionicons name="checkmark-circle" size={18} color="#34d399" />
-                <Text style={{ color: '#fff', fontSize: 14 }}>{item}</Text>
-             </View>
-          ))}
-          <View style={[styles.insightCard, { marginTop: 10 }]}>
-             <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, marginBottom: 4 }}>
-                <Ionicons name="sparkles" size={14} color="#c084fc" />
-                <Text style={[styles.assistantTitle, { color: '#c084fc' }]}>Krios read</Text>
-             </View>
-             <Text style={styles.insightText}>{aiNote?.hook || 'The best next move is to make this task concrete, short, and easy to start.'}</Text>
-          </View>
-        </View>
-      );
-    } else if (actionType === 'plan') {
-      title = 'Action plan';
-      content = (
-        <View style={{ gap: 12 }}>
-          <Text style={{ color: 'rgba(255,255,255,0.8)', lineHeight: 22 }}>Here is the working plan for "{taskTitle}". {noteContextLine}</Text>
-          {(aiNote.flow?.length ? aiNote.flow : aiNote.milestones.map((m, i) => ({ step: i + 1, title: m.label, detail: 'Use this as your next checkpoint.' }))).map((item, i) => (
-            <View key={i} style={styles.aiPlanRow}>
-              <View style={styles.aiPlanBadge}><Text style={styles.aiPlanBadgeText}>{item.step || i + 1}</Text></View>
-              <View style={{ flex: 1 }}>
-                <Text style={styles.aiPlanTitle}>{item.title}</Text>
-                <Text style={styles.aiPlanDetail}>{item.detail}</Text>
-              </View>
-            </View>
-          ))}
-        </View>
-      );
-      setActiveTab('Steps');
-    } else if (actionType === 'custom') {
-      title = 'Krios response';
-      const nextMove = aiNote.milestones?.[0]?.label || aiNote.hook || aiNote.summary;
-      content = <Text style={{ color: 'rgba(255,255,255,0.8)', lineHeight: 22 }}>For "{query || taskTitle}", I am using the saved brief for this task: {aiNote.summary} Next move: {nextMove}</Text>;
-    } else if (actionType === 'motivate') {
-      title = 'Keep momentum';
-      content = <Text style={{ color: 'rgba(255,255,255,0.8)', lineHeight: 22 }}>{aiNote.hook || aiNote.summary}</Text>;
-    }
-
-    setIsAiThinking(false);
-    setAiResponse({ title, content });
-  };
-
   // ── Render Helpers ──
   const priorityColor = params.taskPriority === 'high' ? '#ef4444' : params.taskPriority === 'low' ? '#34d399' : '#f59e0b';
+  const repeatLabel = params.taskType === 'daily' ? 'Daily' : params.taskType === 'custom' ? 'Selected days' : 'One-time';
 
   const renderOverview = () => (
     <View style={styles.tabContent}>
       <View style={styles.assistantCard}>
-         <LinearGradient colors={['rgba(34,211,238,0.12)', 'rgba(99,102,241,0.11)', 'rgba(168,85,247,0.06)']} start={{x:0,y:0}} end={{x:1,y:1}} style={StyleSheet.absoluteFill} />
+         <LinearGradient colors={['rgba(99,102,241,0.14)', 'rgba(168,85,247,0.06)']} start={{x:0,y:0}} end={{x:1,y:1}} style={StyleSheet.absoluteFill} />
          <View style={styles.assistantEdge} />
          <View style={styles.assistantHeader}>
             <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
                <Ionicons name="sparkles" size={14} color="#a855f7" />
-               <Text style={styles.assistantTitle}>Krios AI</Text>
-               <Text style={styles.assistantBeta}>BETA</Text>
+               <Text style={styles.assistantTitle}>A plan for this task</Text>
             </View>
-            <TouchableOpacity><Ionicons name="close" size={18} color="rgba(255,255,255,0.4)" /></TouchableOpacity>
          </View>
-         <Text style={styles.assistantPrompt}>Choose a task-aware action. Krios will use this task, notes, and generated context.</Text>
-         <View style={styles.aiGrid}>
-            {AI_ACTIONS.map(a => (
-              <TouchableOpacity key={a.id} style={styles.aiActionCard} activeOpacity={0.7} onPress={() => { setShowAiInput(true); triggerAIAction(a.id); }}>
-                <View style={[styles.aiActionIconWrap, { backgroundColor: `${a.color}20` }]}>
-                   <Ionicons name={a.icon as any} size={18} color={a.color} />
-                </View>
-                <Text style={styles.aiActionText}>{a.title}</Text>
-              </TouchableOpacity>
-            ))}
-         </View>
-      </View>
-
-      <Text style={styles.sectionTitle}>About this task</Text>
-      <Text style={styles.sectionText}>
-        {aiLoading
-          ? 'Krios is building a task-specific brief...'
-          : aiNote?.summary || 'Connect to Krios AI to generate a task-specific brief for this task.'}
-      </Text>
-
-      <View style={styles.insightCard}>
-         <LinearGradient colors={['rgba(168,85,247,0.15)', 'rgba(168,85,247,0.05)']} style={StyleSheet.absoluteFill} />
-         <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, marginBottom: 8 }}>
-            <Ionicons name="sparkles" size={14} color="#c084fc" />
-            <Text style={[styles.assistantTitle, { color: '#c084fc' }]}>Insight</Text>
-         </View>
-         <Text style={styles.insightText}>
-            {aiNote?.hook || noteContextLine}
+         <Text style={[styles.sectionText, { marginBottom: 0 }]}>
+           {aiLoading
+             ? 'Putting together a practical next step...'
+             : aiNote?.summary || 'Add a little context in Notes and Krios can shape a more useful plan.'}
          </Text>
+         {aiNote?.flow?.[0] && (
+           <View style={styles.nextStep}>
+             <Text style={styles.nextStepLabel}>START HERE</Text>
+             <Text style={styles.aiPlanTitle}>{aiNote.flow[0].title}</Text>
+             <Text style={styles.aiPlanDetail}>{aiNote.flow[0].detail}</Text>
+           </View>
+         )}
+         <TouchableOpacity
+           style={[styles.refreshPlanButton, { marginTop: 16 }, aiLoading && styles.refreshPlanButtonDisabled]}
+           onPress={() => refreshAINote(true)}
+           disabled={aiLoading}
+           accessibilityRole="button"
+         >
+           {aiLoading
+             ? <ActivityIndicator size="small" color="#fff" />
+             : <Text style={styles.refreshPlanText}>{notepadText.trim() ? 'Update plan with my notes' : 'Make this plan fit today'}</Text>}
+         </TouchableOpacity>
       </View>
     </View>
   );
@@ -366,22 +249,23 @@ export default function TaskDetailScreen() {
     <View style={styles.tabContent}>
       {aiLoading ? (
          <Text style={styles.loadingText}>Structuring action plan...</Text>
-      ) : aiNote?.milestones && aiNote.milestones.length > 0 ? (
+      ) : aiNote?.flow?.length ? (
          <View style={styles.stepsContainer}>
-           {aiNote.milestones.map((m, i) => (
-             <TouchableOpacity key={i} style={styles.stepRow} activeOpacity={0.7}>
-                <View style={[styles.stepCircle, m.completed && { backgroundColor: '#34d399' }]}>
-                   {m.completed ? <Ionicons name="checkmark" size={14} color="#fff" /> : <Text style={styles.stepNumber}>{i + 1}</Text>}
+           {aiNote.flow.map((step, i) => (
+             <View key={`${step.step}-${i}`} style={styles.stepRow}>
+                <View style={styles.stepCircle}><Text style={styles.stepNumber}>{step.step || i + 1}</Text></View>
+                <View style={{ flex: 1 }}>
+                  <Text style={styles.aiPlanTitle}>{step.title}</Text>
+                  <Text style={styles.aiPlanDetail}>{step.detail}</Text>
                 </View>
-                <Text style={[styles.stepText, m.completed && { textDecorationLine: 'line-through', opacity: 0.5 }]}>{m.label}</Text>
-             </TouchableOpacity>
+             </View>
            ))}
          </View>
       ) : (
          <View style={styles.stepsContainer}>
            <View style={styles.stepRow}>
              <View style={styles.stepCircle}><Ionicons name="cloud-offline-outline" size={14} color="#fff" /></View>
-             <Text style={styles.stepText}>Connect to Krios AI to generate steps for this task.</Text>
+             <Text style={styles.aiPlanDetail}>Connect to Krios AI to generate steps for this task.</Text>
            </View>
          </View>
       )}
@@ -390,51 +274,43 @@ export default function TaskDetailScreen() {
 
   const renderNotes = () => (
     <View style={styles.notesContent}>
-        <View style={styles.noteHeroCard}>
-          <LinearGradient colors={['rgba(99,102,241,0.22)', 'rgba(168,85,247,0.08)', 'rgba(34,211,238,0.06)']} style={StyleSheet.absoluteFill} />
-          <View style={styles.noteHeroHeader}>
-            <View>
-              <Text style={styles.noteEyebrow}>Krios Notes</Text>
-              <Text style={styles.noteHeroTitle}>Think, capture, then ask better.</Text>
-            </View>
-            {savingNote ? <ActivityIndicator size={16} color="#a855f7" /> : <Ionicons name="checkmark-done" size={18} color="rgba(255,255,255,0.55)" />}
+      <View style={styles.noteHeroCard}>
+        <LinearGradient colors={['rgba(99,102,241,0.18)', 'rgba(168,85,247,0.06)']} style={StyleSheet.absoluteFill} />
+        <View style={styles.noteHeroHeader}>
+          <View>
+            <Text style={styles.noteEyebrow}>YOUR CONTEXT</Text>
+            <Text style={styles.noteHeroTitle}>What should Krios know?</Text>
           </View>
-          <Text style={styles.noteHeroText}>{noteContextLine}</Text>
-          <View style={styles.noteActionRow}>
-            <TouchableOpacity style={styles.noteActionBtn} onPress={() => refreshAINote(true)} disabled={aiLoading}>
-              <Ionicons name="sparkles-outline" size={15} color="#fff" />
-              <Text style={styles.noteActionText}>{aiLoading ? 'Refreshing...' : 'Use notes for AI'}</Text>
-            </TouchableOpacity>
-            <TouchableOpacity style={styles.noteActionBtnGhost} onPress={() => { setShowAiInput(true); triggerAIAction('plan'); }}>
-              <Ionicons name="list-outline" size={15} color="#a5b4fc" />
-              <Text style={styles.noteActionGhostText}>Build plan</Text>
-            </TouchableOpacity>
-          </View>
+          {savingNote ? <ActivityIndicator size={16} color="#a855f7" /> : <Text style={styles.noteSavedText}>Saved</Text>}
         </View>
+        <Text style={styles.noteHeroText}>Capture your limits, available time, or what you have tried. Your notes stay on this device.</Text>
+      </View>
 
-        <View style={styles.notepadCard}>
-          <View style={styles.notepadHeader}>
-            <Text style={styles.notepadTitle}>Personal Notepad</Text>
-            <Text style={styles.notepadMeta}>{notepadText.length} chars</Text>
-          </View>
-          <TextInput
-            style={styles.notepadInput}
-            multiline
-            placeholder="Write what matters: links, blockers, ideas, what you tried, or what you want Krios to consider."
-            placeholderTextColor="rgba(255,255,255,0.25)"
-            value={notepadText}
-            onChangeText={handleNoteChange}
-            onSelectionChange={(event) => setNoteSelection(event.nativeEvent.selection)}
-            textAlignVertical="top"
-          />
-          <View style={styles.noteToolbar}>
-            <TouchableOpacity onPress={() => applyNoteFormat('list')}><Ionicons name="list" size={20} color="rgba(255,255,255,0.6)" /></TouchableOpacity>
-            <TouchableOpacity onPress={() => applyNoteFormat('bold')}><Text style={{ color: 'rgba(255,255,255,0.6)', fontWeight: 'bold', fontSize: 16 }}>B</Text></TouchableOpacity>
-            <TouchableOpacity onPress={() => applyNoteFormat('italic')}><Text style={{ color: 'rgba(255,255,255,0.6)', fontStyle: 'italic', fontSize: 16 }}>I</Text></TouchableOpacity>
-            <TouchableOpacity onPress={() => applyNoteFormat('link')}><Ionicons name="link" size={20} color="rgba(255,255,255,0.6)" /></TouchableOpacity>
-            <TouchableOpacity onPress={() => refreshAINote(true)}><Ionicons name="sparkles-outline" size={20} color="rgba(255,255,255,0.6)" /></TouchableOpacity>
-          </View>
+      <View style={styles.notepadCard}>
+        <View style={styles.notepadHeader}>
+          <Text style={styles.notepadTitle}>Personal Notepad</Text>
+          <Text style={styles.notepadMeta}>{savingNote ? 'Saving…' : `${notepadText.length} characters`}</Text>
         </View>
+        <TextInput
+          style={styles.notepadInput}
+          multiline
+          placeholder="For example: I have 30 minutes after work, and I’m starting from scratch."
+          placeholderTextColor="rgba(255,255,255,0.25)"
+          value={notepadText}
+          onChangeText={handleNoteChange}
+          textAlignVertical="top"
+        />
+        <TouchableOpacity
+          style={[styles.refreshPlanButton, aiLoading && styles.refreshPlanButtonDisabled]}
+          onPress={() => refreshAINote(true)}
+          disabled={aiLoading}
+          accessibilityRole="button"
+        >
+          {aiLoading
+            ? <ActivityIndicator size="small" color="#fff" />
+            : <Text style={styles.refreshPlanText}>Use these notes to update my plan</Text>}
+        </TouchableOpacity>
+      </View>
 
         {notes.length > 0 && (
           <View style={styles.threadCard}>
@@ -463,14 +339,14 @@ export default function TaskDetailScreen() {
          <Animated.Text style={[styles.compactTitle, { opacity: compactHeaderOpacity }]} numberOfLines={1}>
            {params.taskTitle}
          </Animated.Text>
-         <TouchableOpacity style={styles.headerBtn}>
-            <Ionicons name="ellipsis-vertical" size={20} color="#fff" />
-         </TouchableOpacity>
+          <TouchableOpacity style={styles.headerBtn} onPress={openEdit} accessibilityRole="button" accessibilityLabel="Edit task">
+             <Ionicons name="create-outline" size={20} color="#fff" />
+          </TouchableOpacity>
       </View>
 
       <Animated.ScrollView
         style={{ flex: 1 }}
-        contentContainerStyle={{ paddingBottom: activeTab !== 'Notes' ? insets.bottom + 118 : Math.max(insets.bottom, 34) + keyboardHeight }}
+        contentContainerStyle={{ paddingBottom: activeTab === 'Notes' ? Math.max(insets.bottom, 24) + keyboardHeight : insets.bottom + 24 }}
         showsVerticalScrollIndicator={false}
         keyboardShouldPersistTaps="handled"
         scrollEventThrottle={16}
@@ -480,12 +356,8 @@ export default function TaskDetailScreen() {
         )}
       >
         <Animated.View style={[styles.titleSection, { paddingTop: insets.top + 78, opacity: heroOpacity, transform: [{ translateY: heroTranslate }] }]}>
-           <View style={styles.iconCircle}>
-              <Ionicons name="book" size={28} color="#a855f7" />
-           </View>
            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10, marginTop: 16 }}>
               <Text style={styles.taskTitle} numberOfLines={2}>{params.taskTitle}</Text>
-              <TouchableOpacity><Ionicons name="pencil" size={16} color="rgba(255,255,255,0.4)" /></TouchableOpacity>
            </View>
 
            <View style={styles.metaRow}>
@@ -494,8 +366,7 @@ export default function TaskDetailScreen() {
                  <Text style={styles.metaText}>{params.taskPriority || 'Medium'}</Text>
               </View>
               <View style={styles.metaBadge}>
-                 <Ionicons name="calendar-outline" size={12} color="rgba(255,255,255,0.6)" />
-                 <Text style={styles.metaText}>No due date</Text>
+                  <Text style={styles.metaText}>{repeatLabel}</Text>
               </View>
            </View>
         </Animated.View>
@@ -519,87 +390,41 @@ export default function TaskDetailScreen() {
         {activeTab === 'Notes' && renderNotes()}
       </Animated.ScrollView>
 
-      {/* Bottom Floating AI Bar (Only in Overview/Steps) */}
-      {activeTab !== 'Notes' && (
-         <View style={[styles.bottomAIBar, { paddingBottom: insets.bottom + 24 }]}>
-            <TouchableOpacity style={styles.aiInputTrigger} onPress={() => setShowAiInput(true)}>
-               <Text style={styles.aiInputPlaceholder}>Ask Krios anything...</Text>
-               <Ionicons name="send" size={18} color="#6366f1" />
-            </TouchableOpacity>
-         </View>
-      )}
-
-      {/* Full Screen AI Action Flow / Chat (Triggered by input) */}
-      <Modal visible={showAiInput} transparent animationType="slide">
-         <KeyboardAvoidingView
-           style={styles.modalBg}
-           behavior={Platform.OS === 'ios' ? 'padding' : undefined}
-         >
-            <View style={[styles.modalSheet, { paddingTop: insets.top + 20 }]}>
-               <LinearGradient colors={['#080A12', '#11142A', '#090A14']} style={StyleSheet.absoluteFill} />
-                 <View style={styles.modalHeader}>
-                    <View>
-                      <Text style={styles.modalHeaderTitle}>Krios AI <Text style={styles.betaBadge}>BETA</Text></Text>
-                      <Text style={styles.modalHeaderSub}>Using this task, AI brief, and your notes</Text>
-                    </View>
-                    <TouchableOpacity onPress={() => { setShowAiInput(false); setAiResponse(null); }}><Ionicons name="close" size={24} color="#fff" /></TouchableOpacity>
-                 </View>
-                 <ScrollView style={{ flex: 1 }} contentContainerStyle={styles.modalScrollContent} showsVerticalScrollIndicator={false}>
-                    {!aiResponse && !isAiThinking ? (
-                      <>
-                        <Text style={styles.aiChatGreeting}>How can I help with{'\n'}<Text style={{ color: '#818cf8' }}>"{params.taskTitle}"</Text>?</Text>
-                        <View style={styles.modalContextCard}>
-                          <Ionicons name="reader-outline" size={16} color="#a5b4fc" />
-                          <Text style={styles.modalContextText} numberOfLines={3}>{aiNote?.summary || noteContextLine}</Text>
-                        </View>
-
-                        {/* Action List */}
-                        <View style={styles.actionList}>
-                           {AI_ACTIONS.map((action, idx) => {
-                             const ac = { id: action.id, i: action.icon, t: action.modalTitle, d: action.desc };
-                             return (
-                             <TouchableOpacity key={idx} style={styles.actionListItem} onPress={() => triggerAIAction(ac.id)}>
-                                <View style={styles.actionListIcon}><Ionicons name={ac.i as any} size={16} color="#a855f7" /></View>
-                                <View style={{ flex: 1 }}>
-                                   <Text style={styles.actionListTitle}>{ac.t}</Text>
-                                   <Text style={styles.actionListDesc}>{ac.d}</Text>
-                                </View>
-                             </TouchableOpacity>
-                             );
-                           })}
-                        </View>
-                      </>
-                    ) : isAiThinking ? (
-                      <View style={{ alignItems: 'center', justifyContent: 'center', marginTop: 80 }}>
-                         <ActivityIndicator size="large" color="#a855f7" />
-                         <Text style={{ color: 'rgba(255,255,255,0.6)', marginTop: 16 }}>Synthesizing knowledge...</Text>
-                      </View>
-                    ) : (
-                      <View style={styles.aiResponseContainer}>
-                         <Text style={styles.aiResponseTitle}>{aiResponse?.title}</Text>
-                         {aiResponse?.content}
-                      </View>
-                    )}
-                 </ScrollView>
-                 
-                 <View style={[styles.aiInputContainer, { paddingBottom: Math.max(insets.bottom, 12) }]}>
-                   <TextInput
-                     style={styles.noteInput}
-                     placeholder="Ask anything about this task..."
-                     placeholderTextColor="rgba(255,255,255,0.3)"
-                     value={aiQuery}
-                     onChangeText={setAiQuery}
-                     onSubmitEditing={() => {
-                       triggerAIAction('custom', aiQuery);
-                       setAiQuery('');
-                     }}
-                   />
-                   <TouchableOpacity style={styles.sendBtn} onPress={() => { triggerAIAction('custom', aiQuery); setAiQuery(''); }}>
-                      <LinearGradient colors={['#8b5cf6', '#6366f1']} style={StyleSheet.absoluteFill} />
-                      <Ionicons name="send" size={14} color="#fff" />
-                   </TouchableOpacity>
-                 </View>
-              </View>
+      {/* ── Edit task sheet ── */}
+      <Modal visible={showEdit} transparent animationType="fade" onRequestClose={() => setShowEdit(false)}>
+         <KeyboardAvoidingView style={styles.modalBg} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
+            <Pressable style={StyleSheet.absoluteFill} onPress={() => setShowEdit(false)} />
+            <View style={[styles.editSheet, { paddingBottom: Math.max(insets.bottom, 20) }]}>
+               <View style={styles.editHandle} />
+               <Text style={styles.editTitle}>Edit task</Text>
+               <TextInput
+                  style={styles.editInput}
+                  value={editTitle}
+                  onChangeText={setEditTitle}
+                  placeholder="Task name"
+                  placeholderTextColor="rgba(255,255,255,0.35)"
+                  autoFocus
+               />
+               <Text style={styles.editLabel}>REPEAT</Text>
+               <View style={{ flexDirection: 'row', gap: 8 }}>
+                  {([
+                     { key: 'one-time' as const, label: 'Once' },
+                     { key: 'daily' as const, label: 'Every day' },
+                     { key: 'custom' as const, label: 'Custom days' },
+                  ]).map(option => (
+                     <TouchableOpacity
+                        key={option.key}
+                        onPress={() => setEditType(option.key)}
+                        style={[styles.editChip, editType === option.key && { backgroundColor: 'rgba(99,102,241,0.22)', borderColor: '#818cf8' }]}
+                     >
+                        <Text style={[styles.editChipText, editType === option.key && { color: '#fff' }]}>{option.label}</Text>
+                     </TouchableOpacity>
+                  ))}
+               </View>
+               <TouchableOpacity onPress={saveEdit} disabled={savingEdit || !editTitle.trim()} style={[styles.editSave, { opacity: savingEdit || !editTitle.trim() ? 0.5 : 1 }]}>
+                  {savingEdit ? <ActivityIndicator size="small" color="#fff" /> : <Text style={styles.editSaveText}>Save changes</Text>}
+               </TouchableOpacity>
+            </View>
          </KeyboardAvoidingView>
       </Modal>
     </View>
@@ -632,20 +457,14 @@ const styles = StyleSheet.create({
   // Overview
   assistantCard: { borderRadius: 18, borderWidth: 1, borderColor: 'rgba(129,140,248,0.24)', overflow: 'hidden', padding: 16, marginBottom: 24 },
   assistantEdge: { position: 'absolute', left: 0, top: 14, bottom: 14, width: 3, borderTopRightRadius: 3, borderBottomRightRadius: 3, backgroundColor: '#818cf8' },
-  assistantHeader: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginBottom: 12 },
+  assistantHeader: { flexDirection: 'row', alignItems: 'center', marginBottom: 12 },
   assistantTitle: { color: '#fff', fontSize: 13, fontWeight: '700', letterSpacing: 0.5 },
-  assistantBeta: { color: '#a5b4fc', fontSize: 9, fontWeight: '800', letterSpacing: 0.8, paddingHorizontal: 6, paddingVertical: 2, borderRadius: 7, backgroundColor: 'rgba(129,140,248,0.12)', overflow: 'hidden' },
-  assistantPrompt: { color: 'rgba(255,255,255,0.7)', fontSize: 14, marginBottom: 16 },
-  aiGrid: { flexDirection: 'row', gap: 10 },
-  aiActionCard: { flex: 1, backgroundColor: 'rgba(255,255,255,0.03)', borderRadius: 12, padding: 12, alignItems: 'center', borderWidth: 1, borderColor: 'rgba(255,255,255,0.05)' },
-  aiActionIconWrap: { width: 32, height: 32, borderRadius: 10, alignItems: 'center', justifyContent: 'center', marginBottom: 8 },
-  aiActionText: { color: 'rgba(255,255,255,0.8)', fontSize: 10, textAlign: 'center', fontWeight: '500' },
-
-  sectionTitle: { color: '#fff', fontSize: 16, fontWeight: '700', marginBottom: 8 },
   sectionText: { color: 'rgba(255,255,255,0.6)', fontSize: 14, lineHeight: 22, marginBottom: 24 },
-
-  insightCard: { borderRadius: 16, borderWidth: 1, borderColor: 'rgba(168, 85, 247, 0.3)', overflow: 'hidden', padding: 16 },
-  insightText: { color: 'rgba(255,255,255,0.8)', fontSize: 14, lineHeight: 22 },
+  nextStep: { marginTop: 14, padding: 12, gap: 4, borderRadius: 14, backgroundColor: 'rgba(255,255,255,0.05)' },
+  nextStepLabel: { color: '#a5b4fc', fontSize: 10, fontWeight: '800', letterSpacing: 1 },
+  refreshPlanButton: { minHeight: 44, borderRadius: 12, backgroundColor: '#5759c9', alignItems: 'center', justifyContent: 'center', paddingHorizontal: 16 },
+  refreshPlanButtonDisabled: { opacity: 0.6 },
+  refreshPlanText: { color: '#fff', fontSize: 13, fontWeight: '700', textAlign: 'center' },
 
   // Steps
   loadingText: { color: 'rgba(255,255,255,0.5)', textAlign: 'center', marginTop: 20, fontSize: 14 },
@@ -653,7 +472,6 @@ const styles = StyleSheet.create({
   stepRow: { flexDirection: 'row', gap: 12, alignItems: 'flex-start', backgroundColor: 'rgba(255,255,255,0.03)', padding: 14, borderRadius: 16, borderWidth: 1, borderColor: 'rgba(255,255,255,0.05)' },
   stepCircle: { width: 24, height: 24, borderRadius: 12, backgroundColor: 'rgba(99,102,241,0.2)', alignItems: 'center', justifyContent: 'center', marginTop: 2 },
   stepNumber: { color: '#818cf8', fontSize: 12, fontWeight: '700' },
-  stepText: { flex: 1, color: 'rgba(255,255,255,0.9)', fontSize: 15, lineHeight: 22 },
 
   // Notes Notepad
   notesContent: { padding: 20, gap: 16 },
@@ -662,56 +480,30 @@ const styles = StyleSheet.create({
   noteEyebrow: { color: '#a5b4fc', fontSize: 11, fontWeight: '800', textTransform: 'uppercase', letterSpacing: 0.8 },
   noteHeroTitle: { color: '#fff', fontSize: 18, fontWeight: '800', marginTop: 4 },
   noteHeroText: { color: 'rgba(255,255,255,0.68)', fontSize: 13, lineHeight: 20 },
-  noteActionRow: { flexDirection: 'row', gap: 10, marginTop: 14 },
-  noteActionBtn: { flex: 1, height: 42, borderRadius: 14, backgroundColor: '#6366f1', flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 7 },
-  noteActionText: { color: '#fff', fontSize: 13, fontWeight: '800' },
-  noteActionBtnGhost: { height: 42, borderRadius: 14, paddingHorizontal: 14, borderWidth: 1, borderColor: 'rgba(165,180,252,0.28)', flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 7 },
-  noteActionGhostText: { color: '#a5b4fc', fontSize: 13, fontWeight: '800' },
+  noteSavedText: { color: 'rgba(255,255,255,0.48)', fontSize: 11, fontWeight: '600' },
   notepadCard: { borderRadius: 20, borderWidth: 1, borderColor: 'rgba(255,255,255,0.08)', backgroundColor: 'rgba(255,255,255,0.035)', padding: 16 },
   notepadHeader: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginBottom: 12 },
   notepadTitle: { color: '#fff', fontSize: 15, fontWeight: '800' },
   notepadMeta: { color: 'rgba(255,255,255,0.38)', fontSize: 11, fontWeight: '700' },
   notepadInput: { minHeight: 220, color: '#fff', fontSize: 16, lineHeight: 25, paddingTop: 4, paddingBottom: 14 },
-  noteToolbar: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingHorizontal: 18, paddingVertical: 12, backgroundColor: 'rgba(255,255,255,0.05)', borderRadius: 14 },
   threadCard: { borderRadius: 18, borderWidth: 1, borderColor: 'rgba(255,255,255,0.07)', backgroundColor: 'rgba(255,255,255,0.025)', padding: 14 },
   threadTitle: { color: '#fff', fontSize: 14, fontWeight: '800', marginBottom: 10 },
   threadRow: { flexDirection: 'row', gap: 10, paddingVertical: 8, borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: 'rgba(255,255,255,0.06)' },
   threadDot: { width: 7, height: 7, borderRadius: 4, backgroundColor: '#818cf8', marginTop: 7 },
   threadText: { flex: 1, color: 'rgba(255,255,255,0.62)', fontSize: 13, lineHeight: 19 },
 
-  // Bottom AI Bar
-  bottomAIBar: { position: 'absolute', bottom: 0, left: 0, right: 0, paddingHorizontal: 20, paddingTop: 12, backgroundColor: '#0B0D17', borderTopWidth: 1, borderTopColor: 'rgba(255,255,255,0.05)' },
-  aiInputTrigger: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', backgroundColor: 'rgba(255,255,255,0.03)', borderWidth: 1, borderColor: 'rgba(255,255,255,0.08)', borderRadius: 25, paddingHorizontal: 20, paddingVertical: 14 },
-  aiInputPlaceholder: { color: 'rgba(255,255,255,0.4)', fontSize: 14 },
-
-  // AI Modal Flow
   modalBg: { flex: 1, backgroundColor: '#070911' },
-  modalSheet: { flex: 1, backgroundColor: '#080A12' },
-  modalHeader: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingHorizontal: 20, paddingBottom: 20 },
-  modalHeaderTitle: { color: '#fff', fontSize: 16, fontWeight: '700' },
-  modalHeaderSub: { color: 'rgba(255,255,255,0.45)', fontSize: 12, marginTop: 3 },
-  modalScrollContent: { padding: 20, paddingBottom: 34 },
-  betaBadge: { fontSize: 9, color: 'rgba(255,255,255,0.6)', backgroundColor: 'rgba(255,255,255,0.1)', paddingHorizontal: 4, borderRadius: 4 },
-  aiChatGreeting: { color: '#fff', fontSize: 24, fontWeight: '800', lineHeight: 32, marginBottom: 14 },
-  modalContextCard: { flexDirection: 'row', gap: 10, borderRadius: 16, borderWidth: 1, borderColor: 'rgba(129,140,248,0.22)', backgroundColor: 'rgba(129,140,248,0.08)', padding: 12, marginBottom: 22 },
-  modalContextText: { flex: 1, color: 'rgba(255,255,255,0.68)', fontSize: 12, lineHeight: 18 },
-  actionList: { gap: 16 },
-  actionListItem: { flexDirection: 'row', alignItems: 'center', gap: 16, backgroundColor: 'rgba(255,255,255,0.03)', padding: 16, borderRadius: 16, borderWidth: 1, borderColor: 'rgba(255,255,255,0.05)' },
-  actionListIcon: { width: 36, height: 36, borderRadius: 18, backgroundColor: 'rgba(168, 85, 247, 0.1)', alignItems: 'center', justifyContent: 'center' },
-  actionListTitle: { color: '#fff', fontSize: 15, fontWeight: '600', marginBottom: 2 },
-  actionListDesc: { color: 'rgba(255,255,255,0.5)', fontSize: 12 },
-
-  aiResponseContainer: { backgroundColor: 'rgba(168,85,247,0.1)', padding: 20, borderRadius: 20, borderWidth: 1, borderColor: 'rgba(168,85,247,0.3)' },
-  aiResponseTitle: { color: '#fff', fontSize: 18, fontWeight: '700', marginBottom: 16 },
-  resourceCard: { flexDirection: 'row', alignItems: 'center', gap: 12, backgroundColor: 'rgba(255,255,255,0.05)', padding: 12, borderRadius: 12 },
-  viewBtn: { backgroundColor: 'rgba(129, 140, 248, 0.2)', paddingHorizontal: 12, paddingVertical: 6, borderRadius: 8 },
-  aiPlanRow: { flexDirection: 'row', gap: 12, padding: 12, borderRadius: 14, backgroundColor: 'rgba(255,255,255,0.045)', borderWidth: 1, borderColor: 'rgba(255,255,255,0.07)' },
-  aiPlanBadge: { width: 26, height: 26, borderRadius: 13, backgroundColor: 'rgba(99,102,241,0.24)', alignItems: 'center', justifyContent: 'center' },
-  aiPlanBadgeText: { color: '#a5b4fc', fontSize: 12, fontWeight: '800' },
   aiPlanTitle: { color: '#fff', fontSize: 14, fontWeight: '800', marginBottom: 3 },
   aiPlanDetail: { color: 'rgba(255,255,255,0.58)', fontSize: 12, lineHeight: 18 },
 
-  aiInputContainer: { flexDirection: 'row', alignItems: 'center', gap: 10, paddingHorizontal: 20, paddingTop: 12, borderTopWidth: 1, borderTopColor: 'rgba(255,255,255,0.05)' },
-  noteInput: { flex: 1, backgroundColor: 'rgba(255,255,255,0.05)', borderRadius: 20, paddingHorizontal: 16, paddingTop: 12, paddingBottom: 12, color: '#fff', fontSize: 14, minHeight: 44, maxHeight: 100 },
-  sendBtn: { width: 44, height: 44, borderRadius: 22, overflow: 'hidden', alignItems: 'center', justifyContent: 'center' },
+  // Edit sheet
+  editSheet: { position: 'absolute', left: 0, right: 0, bottom: 0, backgroundColor: '#12142A', borderTopLeftRadius: 24, borderTopRightRadius: 24, paddingHorizontal: 20, paddingTop: 12, borderTopWidth: 1, borderTopColor: 'rgba(255,255,255,0.08)' },
+  editHandle: { alignSelf: 'center', width: 42, height: 4, borderRadius: 2, backgroundColor: 'rgba(255,255,255,0.2)', marginBottom: 16 },
+  editTitle: { color: '#fff', fontSize: 18, fontWeight: '800', marginBottom: 14 },
+  editInput: { backgroundColor: 'rgba(255,255,255,0.06)', borderRadius: 14, paddingHorizontal: 14, paddingVertical: 12, color: '#fff', fontSize: 15, borderWidth: 1, borderColor: 'rgba(255,255,255,0.08)' },
+  editLabel: { color: 'rgba(255,255,255,0.45)', fontSize: 11, fontWeight: '800', letterSpacing: 1, marginTop: 18, marginBottom: 10 },
+  editChip: { paddingHorizontal: 14, paddingVertical: 9, borderRadius: 12, borderWidth: 1, borderColor: 'rgba(255,255,255,0.12)' },
+  editChipText: { color: 'rgba(255,255,255,0.6)', fontSize: 13, fontWeight: '700' },
+  editSave: { marginTop: 20, backgroundColor: '#6366f1', borderRadius: 14, paddingVertical: 14, alignItems: 'center' },
+  editSaveText: { color: '#fff', fontSize: 15, fontWeight: '800' },
 });

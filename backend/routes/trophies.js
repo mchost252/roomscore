@@ -72,7 +72,7 @@ router.post('/recompute', protect, async (req, res, next) => {
       data: { newlyUnlocked, count: newlyUnlocked.length },
     });
   } catch (error) {
-    logger.error('Trophy recompute failed:', error);
+    logger.error('Trophy recompute failed');
     next(error);
   }
 });

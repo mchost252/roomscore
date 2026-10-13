@@ -43,6 +43,7 @@ export interface ClientToServerEvents {
   // ─── Rooms ────────────────────────────────────────────────────────────────
   'room:join': (roomId: string) => void;
   'room:leave': (roomId: string) => void;
+  'chat:typing': (data: { roomId: string; isTyping: boolean }) => void;
 
   // ─── Tasks ────────────────────────────────────────────────────────────────
   'task:complete': (data: { taskId: string; roomId: string }) => void;
@@ -93,7 +94,7 @@ export interface ServerToClientEvents {
     conversationId: string;
     emoji: string;
     userId: string;
-    action: 'added' | 'removed';
+    action: 'add' | 'remove';
   }) => void;
 
   'message:status': (data: {
@@ -123,6 +124,7 @@ export interface ServerToClientEvents {
   'dm:typing': (data: {
     userId: string;
     username: string;
+    avatar?: string | null;
     isTyping: boolean;
   }) => void;
 
@@ -144,6 +146,13 @@ export interface ServerToClientEvents {
 
   // ─── Room Events ──────────────────────────────────────────────────────────
   'room:created': (data: any) => void;
+  'chat:typing': (data: {
+    roomId: string;
+    userId: string;
+    username: string;
+    avatar?: string | null;
+    isTyping: boolean;
+  }) => void;
   'room:updated': (data: any) => void;
   'room:deleted': (data: any) => void;
   'room:expired': (data: any) => void;
@@ -186,6 +195,14 @@ export interface ServerToClientEvents {
 
   // ─── Appreciation Events ──────────────────────────────────────────────────
   'appreciation:received': (data: any) => void;
+  'notification:counts': (data: any) => void;
+  'notification:new': (data: any) => void;
+  'notification:read': (data: { id: string }) => void;
+  'notification:readAll': (data?: any) => void;
+  'notification:deleted': (data: { id: string }) => void;
+  'notification:clearedRead': (data?: any) => void;
+  'streak:updated': (data: any) => void;
+  'trophy:unlocked': (data: any) => void;
 
   // ─── Friend Events ────────────────────────────────────────────────────────
   'friend:request': (data: {
