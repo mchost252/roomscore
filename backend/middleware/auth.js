@@ -46,6 +46,7 @@ exports.protect = async (req, res, next) => {
            onboardingCompleted: true,
           streak: true,
           longestStreak: true,
+          lastStreakDate: true,
           totalTasksCompleted: true,
           xp: true,
           lastActive: true,
@@ -284,6 +285,7 @@ exports.isRoomMember = async (req, res, next) => {
               select: {
                 id: true,
                 username: true,
+                displayName: true,
                 avatar: true,
                 streak: true
               }

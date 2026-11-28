@@ -3,6 +3,7 @@ const router = express.Router();
 const { prisma } = require('../config/database');
 const { protect } = require('../middleware/auth');
 const logger = require('../utils/logger');
+const PushNotificationService = require('../services/pushNotificationService');
 
 // @route   GET /api/push/vapid-public-key
 // @desc    Get VAPID public key for push notifications
@@ -157,14 +158,41 @@ router.get('/status', protect, async (req, res, next) => {
         where: { id: req.user.id },
         select: { pushSubscription: true }
       }),
-      prisma.pushDevice.count({ where: { userId: req.user.id, enabled: true } }),
+      prisma.pushDevice.findMany({
+        where: { userId: req.user.id, enabled: true },
+        select: { platform: true, appVersion: true, lastSeenAt: true, createdAt: true },
+      }),
     ]);
 
     res.json({
       success: true,
-      pushEnabled: devices > 0 || !!user.pushSubscription,
-      subscriptionCount: devices + (devices === 0 && user.pushSubscription ? 1 : 0)
+      pushEnabled: devices.length > 0 || !!user.pushSubscription,
+      subscriptionCount: devices.length + (devices.length === 0 && user.pushSubscription ? 1 : 0),
+      devices,
     });
+  } catch (error) {
+    next(error);
+  }
+});
+
+// @route   POST /api/push/test
+// @desc    Send the signed-in user a native-push diagnostic notification
+// @access  Private
+router.post('/test', protect, async (req, res, next) => {
+  try {
+    const result = await PushNotificationService.sendToUser(req.user.id, {
+      title: 'Krios notification test',
+      body: 'If this appears, push notifications are connected to this device.',
+      data: { type: 'system', notificationType: 'system', diagnostic: true },
+    });
+
+    if (!result.success) {
+      return res.status(409).json({
+        success: false,
+        message: result.reason || result.error || 'The push provider did not accept a notification for this device.',
+      });
+    }
+    return res.json({ success: true, message: 'Expo accepted the test notification.' });
   } catch (error) {
     next(error);
   }

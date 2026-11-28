@@ -1,0 +1,42 @@
+<svg width="640" height="500" viewBox="0 0 640 500" fill="none" xmlns="http://www.w3.org/2000/svg">
+<g id="Krios-mark">
+<g id="Vector" filter="url(#filter0_d_6_7)">
+<path d="M108.525 227.869C235.984 225.41 314.672 150 333.934 17.2131C325.738 106.557 311.803 151.639 291.311 201.639C286.94 210.656 290.492 211.339 301.967 203.689C336.393 179.098 370.82 144.262 401.148 116.803L506.885 92.2131L313.852 241.803C267.541 278.279 242.131 357.377 202.787 478.279C234.344 341.393 256.066 276.639 242.951 255.328C231.066 236.066 199.098 227.459 182.295 227.459C271.23 216.393 321.23 149.18 333.934 17.2131C322.459 90.5738 288.443 156.557 242.951 188.115C193.361 210.246 152.787 225.82 108.525 227.869ZM153.607 229.918C231.475 236.066 248.279 264.344 229.426 364.754C235.164 308.607 233.934 278.279 224.508 261.475C210.574 239.754 187.213 232.377 153.607 229.918Z" fill="url(#paint0_linear_6_7)"/>
+</g>
+<g id="Vector_2" filter="url(#filter1_d_6_7)">
+<path d="M344.59 221.721C399.098 254.098 470 339.344 541.311 364.754C445.41 355.738 375.328 292.623 314.672 246.311L344.59 221.721ZM304.836 255.738C353.197 276.23 376.967 350.41 495.41 362.705C411.393 363.934 374.508 322.131 335.574 286.475C323.279 274.18 313.443 262.705 304.836 255.738Z" fill="url(#paint1_linear_6_7)"/>
+</g>
+</g>
+<defs>
+<filter id="filter0_d_6_7" x="100.525" y="9.21312" width="414.361" height="477.066" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB">
+<feFlood flood-opacity="0" result="BackgroundImageFix"/>
+<feColorMatrix in="SourceAlpha" type="matrix" values="0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 127 0" result="hardAlpha"/>
+<feOffset/>
+<feGaussianBlur stdDeviation="4"/>
+<feColorMatrix type="matrix" values="0 0 0 0 0.28 0 0 0 0 0.3 0 0 0 0 1 0 0 0 0.45 0"/>
+<feBlend mode="normal" in2="BackgroundImageFix" result="effect1_dropShadow_6_7"/>
+<feBlend mode="normal" in="SourceGraphic" in2="effect1_dropShadow_6_7" result="shape"/>
+</filter>
+<filter id="filter1_d_6_7" x="296.836" y="213.721" width="252.475" height="159.033" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB">
+<feFlood flood-opacity="0" result="BackgroundImageFix"/>
+<feColorMatrix in="SourceAlpha" type="matrix" values="0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 127 0" result="hardAlpha"/>
+<feOffset/>
+<feGaussianBlur stdDeviation="4"/>
+<feColorMatrix type="matrix" values="0 0 0 0 0.28 0 0 0 0 0.3 0 0 0 0 1 0 0 0 0.45 0"/>
+<feBlend mode="normal" in2="BackgroundImageFix" result="effect1_dropShadow_6_7"/>
+<feBlend mode="normal" in="SourceGraphic" in2="effect1_dropShadow_6_7" result="shape"/>
+</filter>
+<linearGradient id="paint0_linear_6_7" x1="221.639" y1="368.852" x2="422.459" y2="122.951" gradientUnits="userSpaceOnUse">
+<stop stop-color="#7B43EB"/>
+<stop offset="0.25" stop-color="#45DFFF"/>
+<stop offset="0.56" stop-color="#7C54EC"/>
+<stop offset="0.79" stop-color="#64E9FF"/>
+<stop offset="1" stop-color="#3CA7FF"/>
+</linearGradient>
+<linearGradient id="paint1_linear_6_7" x1="334.344" y1="234.836" x2="508.525" y2="368.852" gradientUnits="userSpaceOnUse">
+<stop stop-color="#F4B9FF"/>
+<stop offset="0.48" stop-color="#C780FF"/>
+<stop offset="1" stop-color="#634BDF"/>
+</linearGradient>
+</defs>
+</svg>

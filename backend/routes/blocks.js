@@ -22,20 +22,35 @@ router.post('/', async (req, res, next) => {
     if (!userId || userId === req.user.id) return res.status(400).json({ success: false, message: 'A valid userId is required' });
     const user = await prisma.user.findUnique({ where: { id: userId }, select: { id: true, username: true, avatar: true } });
     if (!user) return res.status(404).json({ success: false, message: 'User not found' });
-    const block = await prisma.userBlock.upsert({
-      where: { blockerId_blockedId: { blockerId: req.user.id, blockedId: userId } },
-      create: { blockerId: req.user.id, blockedId: userId },
-      update: {},
+    const block = await prisma.$transaction(async transaction => {
+      await transaction.friend.deleteMany({
+        where: {
+          OR: [
+            { fromUserId: req.user.id, toUserId: userId },
+            { fromUserId: userId, toUserId: req.user.id },
+          ],
+        },
+      });
+      await transaction.friendship.deleteMany({
+        where: {
+          OR: [
+            { userAId: req.user.id, userBId: userId },
+            { userAId: userId, userBId: req.user.id },
+          ],
+        },
+      });
+      return transaction.userBlock.upsert({
+        where: { blockerId_blockedId: { blockerId: req.user.id, blockedId: userId } },
+        create: { blockerId: req.user.id, blockedId: userId },
+        update: {},
+      });
     });
     const io = req.app.get('io');
     if (io) {
       const event = { userId: req.user.id, blockedUserId: userId };
       io.to(`user:${req.user.id}`).emit('user:blocked', event);
-      io.to(`user:${userId}`).emit('user:blocked', event);
-      // Prune DM presence subscriptions between these users to avoid stale
-      // subscriptions leaking presence/typing events after a block.
       if (typeof io.pruneDmSubscriptionsBetween === 'function') {
-        try { io.pruneDmSubscriptionsBetween(req.user.id, userId); } catch (e) { /* best-effort */ }
+        io.pruneDmSubscriptionsBetween(req.user.id, userId);
       }
     }
     res.json({ success: true, block: { ...block, user: { ...user, _id: user.id } } });
@@ -57,7 +72,7 @@ async function unblock(req, res, next) {
       io.to(`user:${userId}`).emit('user:unblocked', event);
       // Best-effort prune in case any subscriptions remained; safe to call on unblock.
       if (typeof io.pruneDmSubscriptionsBetween === 'function') {
-        try { io.pruneDmSubscriptionsBetween(req.user.id, userId); } catch (e) { /* best-effort */ }
+        io.pruneDmSubscriptionsBetween(req.user.id, userId);
       }
     }
     res.json({ success: true, message: 'User unblocked' });

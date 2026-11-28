@@ -1,4 +1,6 @@
 const express = require('express');
+const crypto = require('crypto');
+const Joi = require('joi');
 const router = express.Router();
 const { prisma } = require('../config/database');
 const { protect } = require('../middleware/auth');
@@ -6,29 +8,79 @@ const logger = require('../utils/logger');
 const { recordDailyActivity } = require('../utils/streak');
 const { evaluateAndUnlock } = require('../services/trophyService');
 
+const startSessionSchema = Joi.object({
+  clientId: Joi.string().max(191),
+  taskId: Joi.string().max(191).allow('', null),
+  taskTitle: Joi.string().max(500).allow('', null),
+  mode: Joi.string().valid('deep', 'sprint', 'flow', 'custom').default('deep'),
+  durationMinutes: Joi.number().integer().min(1).max(999).default(25),
+  startedAt: Joi.date().iso(),
+  soundUsed: Joi.string().max(100).allow('', null),
+}).required();
+
+const completionSchema = Joi.object({
+  completedAt: Joi.date().iso(),
+}).required();
+
 // All routes are mounted at /api/me and require auth.
 
 // @route   POST /api/me/focus-sessions
 // @desc    Record a started focus session (mobile sends its client-generated id)
 // @access  Private
 router.post('/focus-sessions', protect, async (req, res, next) => {
-  try {
-    const { clientId, taskId, taskTitle, mode, durationMinutes, startedAt, soundUsed } = req.body;
-    const node = await prisma.focusSession.upsert({
-      where: { id: clientId || `fs_${Date.now()}` },
-      update: {},
-      create: {
-        id: clientId || undefined,
-        userId: req.user.id,
-        taskId: taskId || null,
-        taskTitle: taskTitle || null,
-        mode: mode || 'deep',
-        durationMinutes: Number(durationMinutes) || 25,
-        soundUsed: soundUsed || null,
-        status: 'ACTIVE',
-        startedAt: startedAt ? new Date(startedAt) : new Date(),
-      },
+  const { error, value } = startSessionSchema.validate(req.body, { abortEarly: false, stripUnknown: true });
+  if (error) {
+    return res.status(400).json({
+      success: false,
+      message: 'Validation error',
+      errors: error.details.map(detail => ({
+        field: detail.path.join('.'),
+        message: detail.message,
+      })),
     });
+  }
+
+  try {
+    const {
+      clientId,
+      taskId,
+      taskTitle,
+      mode,
+      durationMinutes,
+      startedAt,
+      soundUsed,
+    } = value;
+    const sessionId = clientId || crypto.randomUUID();
+    const existing = await prisma.focusSession.findUnique({ where: { id: sessionId } });
+    if (existing) {
+      if (existing.userId !== req.user.id) {
+        return res.status(409).json({ success: false, message: 'Session ID is already in use' });
+      }
+      return res.json({ success: true, session: { ...existing, _id: existing.id } });
+    }
+
+    const sessionData = {
+      id: sessionId,
+      userId: req.user.id,
+      taskId: taskId || null,
+      taskTitle: taskTitle || null,
+      mode,
+      durationMinutes,
+      soundUsed: soundUsed || null,
+      status: 'ACTIVE',
+      startedAt: startedAt ? new Date(startedAt) : new Date(),
+    };
+    let node;
+    try {
+      node = await prisma.focusSession.create({ data: sessionData });
+    } catch (error) {
+      if (error.code !== 'P2002') throw error;
+      const duplicate = await prisma.focusSession.findUnique({ where: { id: sessionId } });
+      if (!duplicate || duplicate.userId !== req.user.id) {
+        return res.status(409).json({ success: false, message: 'Session ID is already in use' });
+      }
+      return res.json({ success: true, session: { ...duplicate, _id: duplicate.id } });
+    }
     res.status(201).json({ success: true, session: { ...node, _id: node.id } });
   } catch (error) {
     next(error);
@@ -39,40 +91,79 @@ router.post('/focus-sessions', protect, async (req, res, next) => {
 // @desc    Mark a focus session completed, returns XP reward
 // @access  Private
 router.post('/focus-sessions/:id/complete', protect, async (req, res, next) => {
-  try {
-    const { completedAt } = req.body;
-    const existing = await prisma.focusSession.findFirst({
-      where: { id: req.params.id, userId: req.user.id },
+  const { error, value } = completionSchema.validate(req.body, { abortEarly: false, stripUnknown: true });
+  if (error) {
+    return res.status(400).json({
+      success: false,
+      message: 'Validation error',
+      errors: error.details.map(detail => ({
+        field: detail.path.join('.'),
+        message: detail.message,
+      })),
     });
-    if (!existing) {
+  }
+
+  try {
+    const { completedAt } = value;
+    const completion = await prisma.$transaction(async (tx) => {
+      const existing = await tx.focusSession.findFirst({
+        where: { id: req.params.id, userId: req.user.id },
+      });
+      if (!existing) return { notFound: true };
+
+      if (existing.status === 'COMPLETED') {
+        return { node: existing, reward: existing.reward || 0, alreadyCompleted: true };
+      }
+      if (existing.status !== 'ACTIVE') {
+        return { inactive: true };
+      }
+
+      const reward = Math.min(999, Math.max(5, Number(existing.durationMinutes) || 0));
+      const claimed = await tx.focusSession.updateMany({
+        where: { id: existing.id, userId: req.user.id, status: 'ACTIVE' },
+        data: {
+          status: 'COMPLETED',
+          completedAt: completedAt ? new Date(completedAt) : new Date(),
+          reward,
+        },
+      });
+      if (claimed.count === 0) {
+        const current = await tx.focusSession.findFirst({
+          where: { id: existing.id, userId: req.user.id },
+        });
+        if (current?.status === 'COMPLETED') {
+          return { node: current, reward: current.reward || 0, alreadyCompleted: true };
+        }
+        return { inactive: true };
+      }
+
+      const node = await tx.focusSession.findFirst({
+        where: { id: existing.id, userId: req.user.id },
+      });
+      await tx.user.update({
+        where: { id: req.user.id },
+        data: {
+          xp: { increment: reward },
+          lastActive: new Date(),
+        },
+      });
+      return { node, reward, alreadyCompleted: false };
+    });
+    if (completion.notFound) {
       return res.status(404).json({ success: false, message: 'Session not found' });
     }
-    if (existing.status === 'COMPLETED') {
+    if (completion.inactive) {
+      return res.status(409).json({ success: false, message: 'Session is not active' });
+    }
+    const { node, reward } = completion;
+    if (completion.alreadyCompleted) {
       return res.json({
         success: true,
-        reward: existing.reward || 0,
-        session: { ...existing, _id: existing.id },
+        reward,
+        session: { ...node, _id: node.id },
         alreadyCompleted: true,
       });
     }
-
-    const reward = Math.max(5, Number(existing.durationMinutes) || 0);
-    const node = await prisma.focusSession.update({
-      where: { id: existing.id },
-      data: {
-        status: 'COMPLETED',
-        completedAt: completedAt ? new Date(completedAt) : new Date(),
-        reward,
-      },
-    });
-
-    await prisma.user.update({
-      where: { id: req.user.id },
-      data: {
-        xp: { increment: reward },
-        lastActive: new Date(),
-      },
-    });
 
     const streakResult = await recordDailyActivity({
       userId: req.user.id,

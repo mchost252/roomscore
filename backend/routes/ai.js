@@ -10,6 +10,8 @@ const router = express.Router();
 const { generateTaskNote, detectVagueness } = require('../services/aiService');
 const { protect } = require('../middleware/auth');
 const { prisma } = require('../config/database');
+const { Readable } = require('stream');
+const jwt = require('jsonwebtoken');
 
 // ---------------------------------------------------------------------------
 // Rate limiting (simple in-memory — per user, 20 AI calls per hour)
@@ -25,40 +27,113 @@ function checkRateLimit(userId) {
     return true;
   }
 
-  function buildLocalTaskContext(timeZone, locale) {
-    const safeTimeZone = typeof timeZone === 'string' && timeZone.length <= 80 ? timeZone : 'UTC';
-    const safeLocale = typeof locale === 'string' && locale.length <= 35 ? locale : 'en';
-    const now = new Date();
-    let resolvedTimeZone = 'UTC';
-    let resolvedLocale = 'en';
-
-    try {
-      new Intl.DateTimeFormat(resolvedLocale, { timeZone: safeTimeZone }).format(now);
-      resolvedTimeZone = safeTimeZone;
-    } catch (_) {}
-
-    try {
-      new Intl.DateTimeFormat(safeLocale).format(now);
-      resolvedLocale = safeLocale;
-    } catch (_) {}
-
-    return {
-      currentTime: now.toISOString(),
-      currentDateTime: new Intl.DateTimeFormat(resolvedLocale, {
-        dateStyle: 'full',
-        timeStyle: 'short',
-        timeZone: resolvedTimeZone,
-      }).format(now),
-      locale: resolvedLocale,
-      timeZone: resolvedTimeZone,
-    };
-  }
-
   if (entry.count >= 20) return false;
 
   entry.count += 1;
   return true;
 }
+
+function buildLocalTaskContext(timeZone, locale) {
+  const safeTimeZone = typeof timeZone === 'string' && timeZone.length <= 80 ? timeZone : 'UTC';
+  const safeLocale = typeof locale === 'string' && locale.length <= 35 ? locale : 'en';
+  const now = new Date();
+  let resolvedTimeZone = 'UTC';
+  let resolvedLocale = 'en';
+
+  try {
+    new Intl.DateTimeFormat(resolvedLocale, { timeZone: safeTimeZone }).format(now);
+    resolvedTimeZone = safeTimeZone;
+  } catch (_) {}
+
+  try {
+    new Intl.DateTimeFormat(safeLocale).format(now);
+    resolvedLocale = safeLocale;
+  } catch (_) {}
+
+  return {
+    currentTime: now.toISOString(),
+    currentDateTime: new Intl.DateTimeFormat(resolvedLocale, {
+      dateStyle: 'full',
+      timeStyle: 'short',
+      timeZone: resolvedTimeZone,
+    }).format(now),
+    locale: resolvedLocale,
+    timeZone: resolvedTimeZone,
+  };
+}
+
+router.post('/agent', protect, async (req, res, next) => {
+  const upstreamBaseUrl = process.env.AI_AGENT_URL;
+  const agentSecret = process.env.AI_AGENT_JWT_SECRET;
+  if (!upstreamBaseUrl || !agentSecret || Buffer.byteLength(agentSecret, 'utf8') < 32) {
+    return res.status(503).json({
+      success: false,
+      message: 'AI chat is temporarily unavailable',
+      code: 'AI_AGENT_NOT_CONFIGURED',
+    });
+  }
+  if (!Array.isArray(req.body?.messages) || req.body.messages.length > 50) {
+    return res.status(400).json({ success: false, message: 'A valid chat message history is required' });
+  }
+  if (!checkRateLimit(req.user.id)) {
+    return res.status(429).json({
+      success: false,
+      message: 'AI rate limit reached. Try again in an hour.',
+      retryAfter: 3600,
+    });
+  }
+
+  const trimmedBaseUrl = upstreamBaseUrl.replace(/\/+$/, '');
+  const url = trimmedBaseUrl.endsWith('/api/chat') ? trimmedBaseUrl : `${trimmedBaseUrl}/api/chat`;
+  const agentToken = jwt.sign(
+    { id: req.user.id },
+    process.env.AI_AGENT_JWT_SECRET,
+    { expiresIn: '2m', issuer: 'krios-api', audience: 'krios-ai-agent' },
+  );
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 120_000);
+
+  try {
+    const upstream = await fetch(url, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${agentToken}`,
+        'Content-Type': 'application/json',
+        Accept: req.get('accept') || 'text/event-stream',
+      },
+      body: JSON.stringify({
+        ...req.body,
+        userId: req.user.id,
+        userName: req.user.username,
+      }),
+      signal: controller.signal,
+    });
+
+    res.status(upstream.status);
+    for (const header of ['content-type', 'cache-control', 'x-vercel-ai-ui-message-stream']) {
+      const value = upstream.headers.get(header);
+      if (value) res.set(header, value);
+    }
+    res.set('X-Accel-Buffering', 'no');
+
+    if (!upstream.body) return res.end();
+    Readable.fromWeb(upstream.body).on('error', error => {
+      if (res.headersSent) res.destroy(error);
+      else next(error);
+    }).pipe(res);
+    res.on('close', () => controller.abort());
+  } catch (error) {
+    if (error.name === 'AbortError') {
+      if (!res.headersSent) {
+        return res.status(504).json({ success: false, message: 'AI chat timed out' });
+      }
+      return res.end();
+    }
+    next(error);
+  } finally {
+    clearTimeout(timeout);
+  }
+});
 
 // ---------------------------------------------------------------------------
 // POST /api/ai/check-vagueness
@@ -269,12 +344,17 @@ router.post('/chat', protect, async (req, res) => {
 
       pendingTasks = tasks.filter(t => !t.isCompleted).slice(0, 15);
       completedCount = tasks.filter(t => t.isCompleted).length;
-    } catch (_) {}
+    } catch (error) {
+      console.error('[AI] chat context unavailable:', error.code || 'UNKNOWN');
+      return res.status(503).json({
+        success: false,
+        error: 'AI_CONTEXT_UNAVAILABLE',
+        message: 'AI chat is temporarily unavailable. Please try again shortly.',
+      });
+    }
 
     // Build system prompt with full user context
-    const now = new Date();
-    const timeOfDay = now.getHours() < 12 ? 'morning' : now.getHours() < 17 ? 'afternoon' : now.getHours() < 21 ? 'evening' : 'night';
-    const dayName = now.toLocaleDateString('en-US', { weekday: 'long' });
+    const localContext = buildLocalTaskContext(req.user.timezone, req.user.locale);
 
     const taskListText = pendingTasks.length > 0
       ? pendingTasks.map((t, i) =>
@@ -286,7 +366,7 @@ router.post('/chat', protect, async (req, res) => {
       ? JSON.stringify(userProfile, null, 2) : 'No profile data yet.';
 
     const systemPrompt = `You are Krios AI — a smart, warm, personal productivity assistant inside the Krios app.
-You are talking to ${userName}. Today is ${dayName}, ${timeOfDay}.
+You are talking to ${userName}. The user's current local date and time is ${localContext.currentDateTime} (${localContext.timeZone}).
 
 WHAT YOU KNOW ABOUT ${userName.toUpperCase()}:
 - Pending tasks (${pendingTasks.length}):
@@ -467,11 +547,10 @@ IMPORTANT: Only return valid JSON. No markdown. No extra text.`;
       });
     }
 
-    // Graceful fallback — don't break the chat UI (still return 200)
-    return res.json({
-      success: true,
-      reply: "I'm having a moment — try again in a second?",
-      taskSuggestion: null,
+    return res.status(503).json({
+      success: false,
+      error: 'AI_PROVIDER_UNAVAILABLE',
+      message: 'AI chat is temporarily unavailable. Please try again shortly.',
     });
   }
 });

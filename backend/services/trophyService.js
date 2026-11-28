@@ -203,7 +203,7 @@ async function evaluateAndUnlockInternal(userId, { silent = false } = {}) {
     try {
       result = await evaluateCriterion(trophy.criterion, userId);
     } catch (err) {
-      logger.error(`Trophy evaluator failed for ${trophy.id}:`, err.message);
+      logger.error('Trophy evaluator failed');
       continue;
     }
 
@@ -267,7 +267,7 @@ async function recheckLegendary(userId, previouslyUnlockedSet) {
     try {
       result = await evaluateCriterion(trophy.criterion, userId);
     } catch (err) {
-      logger.error(`Legendary recheck failed for ${trophy.id}:`, err.message);
+      logger.error('Legendary trophy recheck failed');
       continue;
     }
     if (!result.unlocked) continue;
@@ -334,7 +334,7 @@ async function emitUnlocks(userId, trophies) {
   try {
     io.to(`user:${userId}`).emit('trophy:unlocked', { trophies });
   } catch (err) {
-    logger.warn('Failed to emit trophy unlock:', err.message);
+    logger.warn('Failed to emit trophy unlock');
   }
 }
 

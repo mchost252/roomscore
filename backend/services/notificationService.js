@@ -6,6 +6,22 @@ const {
   buildNotificationDedupeKey,
 } = require('../utils/notificationContract');
 
+// These are persisted/realtime activities that do not already have a dedicated
+// push dispatch in their route. Keeping the list explicit avoids duplicating
+// chat, task, friend, nudge, and achievement pushes.
+const FALLBACK_NATIVE_PUSH_TYPES = new Set([
+  'room_invite',
+  'room_join_requested',
+  'room_join_rejected',
+  'room_role_changed',
+  'room_updated',
+  'room_chat_locked',
+  'room_chat_unlocked',
+  'task_approved',
+  'appreciation_received',
+  'system',
+]);
+
 function parseData(value) {
   if (value && typeof value === 'object') return value;
   if (typeof value !== 'string') return {};
@@ -121,6 +137,7 @@ class NotificationService {
         where: {
           toUserId: userId,
           read: false,
+          status: { notIn: ['scheduled', 'failed'] },
           OR: [
             { deletedFor: null },
             { NOT: { deletedFor: { contains: userId } } },
@@ -237,7 +254,27 @@ class NotificationService {
       }
 
       const normalized = normalizeNotification(notification);
-      logger.info(`Notification created for user ${userIdString}: ${type}`);
+      logger.info('Notification persisted');
+
+      // Messages and core room/task events have purpose-built push payloads in
+      // their routes. The remaining activity notifications used to exist only
+      // in the notification centre/socket, which made them invisible while the
+      // app was backgrounded. Require lazily to avoid a service import cycle.
+      if (FALLBACK_NATIVE_PUSH_TYPES.has(type)) {
+        try {
+          const PushNotificationService = require('./pushNotificationService');
+          const payloadData = parseData(normalized.data);
+          await PushNotificationService.sendToUser(userIdString, {
+            title: title || 'Krios update',
+            body: message || 'You have a new activity update.',
+            tag: `activity-${type}-${normalized.id}`,
+            categoryId: type === 'room_invite' ? 'room_invite' : undefined,
+            data: { ...payloadData, type },
+          });
+        } catch (pushError) {
+          logger.warn('Fallback activity push failed');
+        }
+      }
 
       try {
         const io = getIO();
@@ -253,15 +290,15 @@ class NotificationService {
           io.to(`user:${userIdString}`).emit('notification:unreadCount', { unreadCount });
           this.getUnreadSummary(userIdString)
             .then(summary => io.to(`user:${userIdString}`).emit('notification:counts', summary))
-            .catch(err => logger.warn('Failed to emit notification counts:', err.message));
+            .catch(() => logger.warn('Failed to emit notification counts'));
         }
       } catch (emitErr) {
-        logger.warn('Failed to emit socket event for notification:', emitErr.message);
+        logger.warn('Failed to emit socket event for notification');
       }
 
       return normalized;
     } catch (error) {
-      logger.error('Error creating notification:', error);
+      logger.error('Error creating notification');
       return null;
     }
   }
@@ -273,7 +310,14 @@ class NotificationService {
       type: 'task_reminder',
       title: 'Task Reminder',
       message: `Don't forget to complete "${task.title}" in ${room.name}`,
-      roomId: room.id || room._id
+      roomId: room.id || room._id,
+      // Names travel with the notification so the thread opens fully labelled
+      // instead of falling back to a generic "Task" / "Room".
+      data: {
+        taskId: task.id || task._id,
+        taskTitle: task.title,
+        roomName: room.name,
+      },
     });
   }
 
@@ -344,7 +388,7 @@ class NotificationService {
       logger.info(`Cleaned up ${result.count} old notifications`);
       return result.count;
     } catch (error) {
-      logger.error('Error cleaning up notifications:', error);
+      logger.error('Error cleaning up notifications');
       return 0;
     }
   }

@@ -2,8 +2,16 @@ const express = require('express');
 const router = express.Router();
 const { protect } = require('../middleware/auth');
 const { prisma } = require('../config/database');
+const { evaluateAndUnlock } = require('../services/trophyService');
 const logger = require('../utils/logger');
-const { getLocalDayKey } = require('../utils/streak');
+const { getLocalDayKey, recordDailyActivity } = require('../utils/streak');
+
+function fireTrophyCheck(userId) {
+  if (!userId) return;
+  evaluateAndUnlock(userId).catch(() =>
+    logger.error('Trophy evaluation failed'),
+  );
+}
 
 /**
  * User Activity API
@@ -219,6 +227,56 @@ router.get('/me', protect, async (req, res, next) => {
     });
   } catch (error) {
     logger.error('Activity fetch failed');
+    next(error);
+  }
+});
+
+/**
+ * POST /check-in
+ *
+ * Manual daily streak check-in.
+ */
+router.post('/check-in', protect, async (req, res, next) => {
+  try {
+    const timezone = req.user.timezone || 'UTC';
+    const occurredAt = req.body?.occurredAt ? new Date(req.body.occurredAt) : new Date();
+    if (Number.isNaN(occurredAt.getTime()) || occurredAt.getTime() > Date.now() + 5 * 60 * 1000) {
+      return res.status(400).json({ success: false, message: 'Invalid check-in date' });
+    }
+    const streakResult = await recordDailyActivity({
+      userId: req.user.id,
+      timezone,
+      occurredAt,
+    });
+
+    if (!streakResult) {
+      return res.status(400).json({ success: false, message: 'Could not record check-in' });
+    }
+
+    const io = req.app.get('io');
+    if (streakResult.changed && io) {
+      io.to(`user:${req.user.id}`).emit('streak:updated', {
+        userId: req.user.id,
+        streak: streakResult.streak,
+        longestStreak: streakResult.longestStreak,
+        streakChanged: true,
+        activityDate: streakResult.activityDate,
+        activityType: 'manual_checkin',
+      });
+    }
+
+    fireTrophyCheck(req.user.id);
+
+    res.json({
+      success: true,
+      streak: streakResult.streak,
+      longestStreak: streakResult.longestStreak,
+      changed: streakResult.changed,
+      alreadyCheckedIn: !streakResult.changed,
+      message: streakResult.changed ? 'Streak updated for today!' : 'Already checked in for today!',
+    });
+  } catch (error) {
+    logger.error('Manual check-in failed');
     next(error);
   }
 });

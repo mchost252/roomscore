@@ -1,5 +1,6 @@
 const express = require('express');
 const router = express.Router();
+const moment = require('moment-timezone');
 const { protect } = require('../middleware/auth');
 const { prisma } = require('../config/database');
 const { evaluateAndUnlock } = require('../services/trophyService');
@@ -39,7 +40,7 @@ router.get('/', protect, async (req, res, next) => {
 // @access  Private
 router.post('/', protect, async (req, res, next) => {
   try {
-    const { id, title, description, taskType, daysOfWeek, allDay, dueDate, priority, bucket } = req.body;
+    const { id, title, description, taskType, daysOfWeek, allDay, dueDate, priority, bucket, reminderOffsetMinutes } = req.body;
 
     if (!title || title.trim().length === 0) {
       return res.status(400).json({ success: false, message: 'Title is required' });
@@ -66,7 +67,10 @@ router.post('/', protect, async (req, res, next) => {
         allDay: allDay === true,
         priority: priority || 'medium',
         bucket: bucket || null,
-        dueDate: dueDate ? new Date(dueDate) : null
+        dueDate: dueDate ? new Date(dueDate) : null,
+        reminderOffsetMinutes: Number.isInteger(reminderOffsetMinutes) && reminderOffsetMinutes >= 0
+          ? reminderOffsetMinutes
+          : null
       }
     });
 
@@ -84,19 +88,15 @@ router.post('/', protect, async (req, res, next) => {
 // @access  Private
 router.put('/:taskId', protect, async (req, res, next) => {
   try {
-    const task = await prisma.personalTask.findUnique({
-      where: { id: req.params.taskId }
+    const task = await prisma.personalTask.findFirst({
+      where: { id: req.params.taskId, userId: req.user.id }
     });
 
     if (!task) {
       return res.status(404).json({ success: false, message: 'Task not found' });
     }
 
-    if (task.userId !== req.user.id) {
-      return res.status(403).json({ success: false, message: 'Not authorized' });
-    }
-
-    const { title, description, taskType, daysOfWeek, allDay, dueDate, priority, bucket } = req.body;
+    const { title, description, taskType, daysOfWeek, allDay, dueDate, priority, bucket, reminderOffsetMinutes } = req.body;
 
     const updatedTask = await prisma.personalTask.update({
       where: { id: req.params.taskId },
@@ -108,7 +108,12 @@ router.put('/:taskId', protect, async (req, res, next) => {
         ...(allDay !== undefined && { allDay: allDay === true }),
         ...(priority !== undefined && { priority }),
         ...(bucket !== undefined && { bucket }),
-        ...(dueDate !== undefined && { dueDate: dueDate ? new Date(dueDate) : null })
+        ...(dueDate !== undefined && { dueDate: dueDate ? new Date(dueDate) : null }),
+        ...(reminderOffsetMinutes !== undefined && {
+          reminderOffsetMinutes: Number.isInteger(reminderOffsetMinutes) && reminderOffsetMinutes >= 0
+            ? reminderOffsetMinutes
+            : null,
+        })
       }
     });
 
@@ -126,16 +131,12 @@ router.put('/:taskId', protect, async (req, res, next) => {
 // @access  Private
 router.delete('/:taskId', protect, async (req, res, next) => {
   try {
-    const task = await prisma.personalTask.findUnique({
-      where: { id: req.params.taskId }
+    const task = await prisma.personalTask.findFirst({
+      where: { id: req.params.taskId, userId: req.user.id }
     });
 
     if (!task) {
       return res.status(404).json({ success: false, message: 'Task not found' });
-    }
-
-    if (task.userId !== req.user.id) {
-      return res.status(403).json({ success: false, message: 'Not authorized' });
     }
 
     await prisma.personalTask.delete({
@@ -156,20 +157,18 @@ router.delete('/:taskId', protect, async (req, res, next) => {
 // @access  Private
 router.post('/:taskId/complete', protect, async (req, res, next) => {
   try {
-    const task = await prisma.personalTask.findUnique({
-      where: { id: req.params.taskId }
+    const task = await prisma.personalTask.findFirst({
+      where: { id: req.params.taskId, userId: req.user.id }
     });
 
     if (!task) {
       return res.status(404).json({ success: false, message: 'Task not found' });
     }
 
-    if (task.userId !== req.user.id) {
-      return res.status(403).json({ success: false, message: 'Not authorized' });
-    }
-
-    const timezone = req.user.timezone || 'UTC';
-    const todayKey = getLocalDayKey(new Date(), timezone);
+    const configuredTimezone = req.user.timezone || 'UTC';
+    const timezone = moment.tz.zone(configuredTimezone) ? configuredTimezone : 'UTC';
+    const occurredAt = new Date();
+    const todayKey = getLocalDayKey(occurredAt, timezone);
     const completedKey = task.completedAt
       ? getLocalDayKey(new Date(task.completedAt), timezone)
       : null;
@@ -178,25 +177,58 @@ router.post('/:taskId/complete', protect, async (req, res, next) => {
       return res.status(400).json({ success: false, message: 'Task already completed today' });
     }
 
-    const updatedTask = await prisma.personalTask.update({
-      where: { id: req.params.taskId },
-      data: {
-        isCompleted: true,
-        completedAt: new Date()
-      }
+    const localDayStart = moment.tz(occurredAt, timezone).startOf('day').toDate();
+    const completionWhere = {
+      id: task.id,
+      userId: req.user.id,
+      OR: repeats
+        ? [
+          { isCompleted: false },
+          { isCompleted: true, completedAt: null },
+          { isCompleted: true, completedAt: { lt: localDayStart } },
+        ]
+        : [{ isCompleted: false }],
+    };
+    const updatedTask = await prisma.$transaction(async transaction => {
+      const claim = await transaction.personalTask.updateMany({
+        where: completionWhere,
+        data: { isCompleted: true, completedAt: occurredAt },
+      });
+      if (claim.count !== 1) return null;
+
+      await transaction.user.update({
+        where: { id: req.user.id },
+        data: {
+          totalTasksCompleted: { increment: 1 },
+          xp: { increment: calculateTaskXp(task.points, task.priority) },
+        },
+      });
+
+      return transaction.personalTask.findFirst({
+        where: { id: task.id, userId: req.user.id },
+      });
     });
 
-    await prisma.user.update({
-      where: { id: req.user.id },
-      data: {
-        totalTasksCompleted: { increment: 1 },
-        xp: { increment: calculateTaskXp(task.points, task.priority) }
+    if (!updatedTask) {
+      const currentTask = await prisma.personalTask.findFirst({
+        where: { id: task.id, userId: req.user.id },
+      });
+      if (!currentTask) {
+        return res.status(404).json({ success: false, message: 'Task not found' });
       }
-    });
+      const currentCompletedKey = currentTask.completedAt
+        ? getLocalDayKey(new Date(currentTask.completedAt), timezone)
+        : null;
+      if (currentTask.isCompleted && (!repeats || currentCompletedKey === todayKey)) {
+        return res.status(400).json({ success: false, message: 'Task already completed today' });
+      }
+      return res.status(409).json({ success: false, message: 'Task changed while completing; please retry' });
+    }
 
     const streakResult = await recordDailyActivity({
       userId: req.user.id,
       timezone,
+      occurredAt,
     });
 
     const io = req.app.get('io');

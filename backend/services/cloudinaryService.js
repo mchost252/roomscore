@@ -53,26 +53,56 @@ function extractPublicId(url) {
   if (!url || typeof url !== 'string' || !url.includes('res.cloudinary.com')) {
     return null;
   }
-  const match = url.match(
-    /res\.cloudinary\.com\/[^/]+\/image\/upload\/(?:v\d+\/)?(.+?)(?:\.[^.]+)?$/
-  );
-  return match ? decodeURIComponent(match[1]) : null;
+
+  try {
+    const pathname = new URL(url).pathname;
+    const match = pathname.match(
+      /\/[^/]+\/(image|video|raw|audio|auto)\/(?:upload|fetch|private|authenticated)\/(?:v\d+\/)?(.+)$/i,
+    );
+
+    if (!match) return null;
+    // Cloudinary raw assets include their extension in the public ID; image and
+    // video delivery URLs do not. Stripping `.pdf` makes destroy return not found.
+    const resourceType = match[1].toLowerCase();
+    const publicId = resourceType === 'raw'
+      ? match[2]
+      : match[2].replace(/\.[^.]+$/, '');
+    return publicId ? decodeURIComponent(publicId) : null;
+  } catch {
+    return null;
+  }
 }
 
-async function uploadImage(buffer, folder) {
+function getResourceType(urlOrPublicId) {
+  if (!urlOrPublicId || typeof urlOrPublicId !== 'string') return 'image';
+  if (urlOrPublicId.includes('res.cloudinary.com')) {
+    const match = urlOrPublicId.match(
+      /res\.cloudinary\.com\/[^/]+\/([^/]+)\/(?:upload|fetch|private|authenticated)/i,
+    );
+    if (match && match[1]) return match[1].toLowerCase();
+  }
+  return 'image';
+}
+
+async function uploadImage(buffer, folder, options = {}) {
+  if (!CLOUDINARY_CLOUD_NAME || !CLOUDINARY_API_KEY || !CLOUDINARY_API_SECRET) {
+    throw new Error('Cloudinary is not configured');
+  }
+
   const base64 = buffer.toString('base64');
   const timestamp = Math.round(Date.now() / 1000);
   const signParams = {
     timestamp: timestamp.toString(),
     folder: folder,
   };
+  if (options.publicId) signParams.public_id = options.publicId;
+  if (options.overwrite) signParams.overwrite = 'true';
   const signature = generateSignature(signParams);
 
   const result = await httpsPost('/image/upload', {
-    file: `data:image/jpeg;base64,${base64}`,
+    file: `data:${options.mimeType || 'image/jpeg'};base64,${base64}`,
     api_key: CLOUDINARY_API_KEY,
-    timestamp: timestamp.toString(),
-    folder: folder,
+    ...signParams,
     signature: signature,
   });
 
@@ -85,9 +115,14 @@ async function uploadImage(buffer, folder) {
   return result.data.secure_url;
 }
 
-async function deleteImage(publicId) {
-  if (!publicId || !CLOUDINARY_CLOUD_NAME) return;
+async function deleteImage(publicId, resourceType = 'image') {
+  if (!publicId) throw new Error('Cloudinary public ID is required');
+  if (!CLOUDINARY_CLOUD_NAME || !CLOUDINARY_API_KEY || !CLOUDINARY_API_SECRET) {
+    throw new Error('Cloudinary is not configured');
+  }
 
+  const resolvedResourceType = getResourceType(publicId).toLowerCase();
+  const type = resourceType || resolvedResourceType || 'image';
   const timestamp = Math.round(Date.now() / 1000);
   const signParams = {
     public_id: publicId,
@@ -95,18 +130,20 @@ async function deleteImage(publicId) {
   };
   const signature = generateSignature(signParams);
 
-  const result = await httpsPost('/image/destroy', {
+  const result = await httpsPost(`/${type}/destroy`, {
     ...signParams,
     api_key: CLOUDINARY_API_KEY,
     signature: signature,
+    resource_type: type,
   });
 
   if (result.status !== 200) {
-    console.warn(
-      `[cloudinaryService] Delete failed for ${publicId}:`,
-      result.data
-    );
+    throw new Error(`Cloudinary delete failed with status ${result.status}`);
   }
+  if (result.data?.result && !['ok', 'not found'].includes(result.data.result)) {
+    throw new Error(`Cloudinary delete failed with result ${result.data.result}`);
+  }
+  return true;
 }
 
 async function migrateBase64ToCloudinary(base64String, folder) {

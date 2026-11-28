@@ -28,7 +28,7 @@ async function migrateAvatars() {
 
     for (const user of users) {
       try {
-        logger.info(`Migrating avatar for user ${user.id}...`);
+        logger.info('Migrating user avatar');
         const cloudinaryUrl = await cloudinaryService.migrateBase64ToCloudinary(
           user.avatar,
           `krios/avatars/${user.id}`
@@ -39,7 +39,7 @@ async function migrateAvatars() {
         });
         totalMigrated++;
       } catch (error) {
-        logger.error(`Failed to migrate avatar for user ${user.id}:`, error.message);
+        logger.error('Failed to migrate user avatar');
         totalFailed++;
       }
     }
@@ -118,7 +118,7 @@ async function main() {
 
 main()
   .catch((err) => {
-    logger.error('Migration failed:', err);
+    logger.error('Image migration failed');
     process.exit(1);
   })
   .finally(async () => {

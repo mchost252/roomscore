@@ -41,13 +41,11 @@ async function backfillAll() {
         usersProcessed++;
 
         logger.info(
-          `[backfill] ${user.email} (${user.id}) -> ` +
-          `+${created} rows, ${newlyUnlocked.length} unlocked ` +
-          `(${newlyUnlocked.map((t) => t.id).join(', ') || 'none'})`,
+          `[backfill] Processed one user: +${created} rows, ${newlyUnlocked.length} unlocked`,
         );
       } catch (err) {
         errors++;
-        logger.error(`[backfill] failed for ${user.id}: ${err.message}`);
+        logger.error('[backfill] User trophy evaluation failed');
       }
     }
 
@@ -65,12 +63,12 @@ async function backfillAll() {
 
 async function backfillOne(userId) {
   if (!userId) throw new Error('userId is required');
-  const user = await prisma.user.findUnique({ where: { id: userId }, select: { id: true, email: true } });
-  if (!user) throw new Error(`No user with id ${userId}`);
+  const user = await prisma.user.findUnique({ where: { id: userId }, select: { id: true } });
+  if (!user) throw new Error('User not found');
 
-  logger.info(`[backfill-one] running for ${user.email} (${user.id})`);
+  logger.info('[backfill-one] Processing one user');
   const newly = await evaluateAndUnlock(user.id, { silent: true });
-  logger.info(`[backfill-one] unlocked: ${newly.length} -> ${newly.map((t) => t.id).join(', ') || 'none'}`);
+  logger.info(`[backfill-one] Unlocked ${newly.length} trophies`);
   return newly;
 }
 
@@ -97,7 +95,7 @@ async function main() {
       process.exit(1);
     }
   } catch (err) {
-    logger.error('Backfill failed:', err);
+    logger.error('Backfill failed');
     process.exitCode = 1;
   } finally {
     await disconnectDatabase();

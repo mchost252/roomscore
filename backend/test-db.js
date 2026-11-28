@@ -1,12 +1,17 @@
 const { Client } = require('pg');
+if (!process.env.DATABASE_URL) {
+  console.error('DATABASE_URL is required');
+  process.exit(1);
+}
 const client = new Client({
-  connectionString: 'postgresql://postgres.pewtaqiljwqzzvzcoscf:Bo37zap3BkeWhfom@aws-1-eu-west-1.pooler.supabase.com:5432/postgres'
+  connectionString: process.env.DATABASE_URL
 });
 client.connect()
   .then(() => {
     console.log('Connected successfully!');
     return client.end();
   })
-  .catch(err => {
-    console.error('Connection error:', err.message);
+  .catch(() => {
+    console.error('Database connection failed');
+    process.exitCode = 1;
   });

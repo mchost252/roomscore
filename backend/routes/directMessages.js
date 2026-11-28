@@ -1,12 +1,59 @@
 const express = require('express');
+const Joi = require('joi');
 const router = express.Router();
 const { protect } = require('../middleware/auth');
-const { prisma } = require('../config/database');
+const { prisma, isSQLite } = require('../config/database');
 const NotificationService = require('../services/notificationService');
 const PushNotificationService = require('../services/pushNotificationService');
 const logger = require('../utils/logger');
 const { evaluateAndUnlock } = require('../services/trophyService');
 const { isBlocked, blockedResponse } = require('../utils/blocking');
+const { buildReplySnapshot } = require('../utils/replySnapshot');
+const { registerMessageMedia } = require('../services/mediaRetentionService');
+const { deliverScheduledMessage } = require('../services/scheduledMessageService');
+const { isRoomRecordExpired } = require('../utils/roomRetention');
+const { validate, sendDirectMessageSchema } = require('../middleware/validation');
+const { parseJsonField, serializeJsonField } = require('../utils/jsonField');
+
+const chatTagSchema = Joi.object({
+  label: Joi.string().trim().min(1).max(24).required(),
+  type: Joi.string().valid('note', 'deadline', 'rule').required(),
+  dueAt: Joi.date().iso().allow(null),
+  sourceMessageId: Joi.string().max(191).allow(null),
+}).required();
+
+const cardPayloadSchemas = {
+  task: Joi.object({
+    taskId: Joi.string().max(191).allow(null),
+    title: Joi.string().trim().min(1).max(100).required(),
+    dueText: Joi.string().max(80).allow('', null),
+    dueDate: Joi.string().isoDate().allow(null),
+  }).required(),
+  focus: Joi.object({
+    minutes: Joi.number().integer().valid(25).required(),
+    title: Joi.string().max(80).default('Focus sprint'),
+  }).required(),
+  thanks: Joi.object({
+    message: Joi.string().trim().min(1).max(140).required(),
+  }).required(),
+};
+
+function directPair(userId, friendId) {
+  return [String(userId), String(friendId)].sort();
+}
+
+async function hasAcceptedFriendship(userId, friendId) {
+  return Boolean(await prisma.friend.findFirst({
+    where: {
+      status: 'accepted',
+      OR: [
+        { fromUserId: userId, toUserId: friendId },
+        { fromUserId: friendId, toUserId: userId },
+      ],
+    },
+    select: { id: true },
+  }));
+}
 
 function parseReactions(value) {
   if (Array.isArray(value)) return value;
@@ -21,9 +68,12 @@ function parseReactions(value) {
 
 router.use(protect, async (req, res, next) => {
   const parts = req.path.split('/').filter(Boolean);
-  const friendId = parts[0] === 'read'
-    ? parts[1]
-    : (parts[0] === 'conversations' ? parts[1] : (parts[0] === 'message' ? null : parts[0]));
+  let friendId = parts[0];
+  if (['read', 'tags', 'conversations'].includes(parts[0])) {
+    friendId = parts[1];
+  } else if (parts[0] === 'message' || parts[0] === 'scheduled') {
+    friendId = null;
+  }
   if (!friendId || friendId === 'unread-count') return next();
   if (friendId && await isBlocked(req.user.id, friendId)) return blockedResponse(res);
   next();
@@ -44,6 +94,20 @@ function addDeletedFor(deletedFor, userId) {
   return hasDeletedFor(deletedFor, userId)
     ? deletedFor
     : [deletedFor, userId].filter(Boolean).join(',');
+}
+
+function formatDirectMessage(dm) {
+  return {
+    ...dm,
+    _id: dm.id,
+    message: dm.content,
+    sender: { ...dm.fromUser, _id: dm.fromUser.id },
+    recipient: { ...dm.toUser, _id: dm.toUser.id },
+    replyTo: dm.replyToText ? { _id: dm.replyToId, message: dm.replyToText } : null,
+    payload: parseJsonField(dm.payload),
+    linkPreview: parseJsonField(dm.linkPreview),
+    habitShare: parseJsonField(dm.habitShare),
+  };
 }
 
 function parseNotificationData(value) {
@@ -144,6 +208,12 @@ router.get('/conversations', protect, async (req, res, next) => {
                       { NOT: { deletedFor: { contains: userId } } },
                     ],
                   },
+                  {
+                    OR: [
+                      { status: { notIn: ['scheduled', 'failed'] } },
+                      { fromUserId: userId },
+                    ],
+                  },
                 ],
               },
               orderBy: { createdAt: 'desc' },
@@ -157,6 +227,7 @@ router.get('/conversations', protect, async (req, res, next) => {
             fromUserId: { in: allCounterpartIds },
             toUserId: userId,
             read: false,
+            status: { notIn: ['scheduled', 'failed'] },
             OR: [
               { deletedFor: null },
               { NOT: { deletedFor: { contains: userId } } },
@@ -280,6 +351,142 @@ router.put('/conversations/:friendId/preferences', protect, async (req, res, nex
   }
 });
 
+router.get('/tags/:friendId', protect, async (req, res, next) => {
+  try {
+    const userId = req.user.id;
+    const { friendId } = req.params;
+    if (!(await hasAcceptedFriendship(userId, friendId))) {
+      return res.status(403).json({ success: false, message: 'Tags require an accepted friendship' });
+    }
+    const [userAId, userBId] = directPair(userId, friendId);
+    const tags = await prisma.directChatTag.findMany({
+      where: { userAId, userBId },
+      orderBy: { createdAt: 'asc' },
+    });
+    res.json({ success: true, tags, limit: 3 });
+  } catch (error) {
+    next(error);
+  }
+});
+
+router.post('/tags/:friendId', protect, async (req, res, next) => {
+  const { error, value } = chatTagSchema.validate(req.body, { abortEarly: false, stripUnknown: true });
+  if (error) {
+    return res.status(400).json({
+      success: false,
+      message: 'Invalid tag',
+      errors: error.details.map(detail => detail.message),
+    });
+  }
+
+  try {
+    const userId = req.user.id;
+    const { friendId } = req.params;
+    if (!(await hasAcceptedFriendship(userId, friendId))) {
+      return res.status(403).json({ success: false, message: 'Tags require an accepted friendship' });
+    }
+    const [userAId, userBId] = directPair(userId, friendId);
+
+    if (value.sourceMessageId) {
+      const source = await prisma.directMessage.findFirst({
+        where: {
+          id: value.sourceMessageId,
+          OR: [
+            { fromUserId: userId, toUserId: friendId },
+            { fromUserId: friendId, toUserId: userId },
+          ],
+        },
+        select: { id: true },
+      });
+      if (!source) {
+        return res.status(404).json({ success: false, message: 'Source message not found' });
+      }
+    }
+
+    const { tag, systemMessage } = await prisma.$transaction(async tx => {
+      const count = await tx.directChatTag.count({ where: { userAId, userBId } });
+      if (count >= 3) {
+        throw Object.assign(new Error('Tag limit reached. Unpin one first.'), { statusCode: 409 });
+      }
+      const createdTag = await tx.directChatTag.create({
+        data: {
+          userAId,
+          userBId,
+          label: value.label,
+          type: value.type,
+          dueAt: value.dueAt ? new Date(value.dueAt) : null,
+          pinnedById: userId,
+          pinnedByName: req.user.username,
+          sourceMessageId: value.sourceMessageId || null,
+        },
+      });
+      const createdMessage = await tx.directMessage.create({
+        data: {
+          fromUserId: userId,
+          toUserId: friendId,
+          type: 'system',
+          status: 'sent',
+          content: `${req.user.username} pinned a tag: ${value.label}`,
+          read: false,
+        },
+        include: {
+          fromUser: { select: { id: true, username: true } },
+          toUser: { select: { id: true, username: true } },
+        },
+      });
+      return { tag: createdTag, systemMessage: createdMessage };
+    });
+
+    const io = req.app.get('io');
+    io?.to(`user:${userId}`).emit('tag:pinned', { friendId, tag });
+    io?.to(`user:${friendId}`).emit('tag:pinned', { friendId: userId, tag });
+    const formattedSystemMessage = formatDirectMessage(systemMessage);
+    io?.to(`user:${userId}`).emit('new_direct_message', formattedSystemMessage);
+    io?.to(`user:${friendId}`).emit('new_direct_message', formattedSystemMessage);
+    res.status(201).json({ success: true, tag });
+  } catch (error) {
+    if (error?.statusCode === 409 || String(error?.message).includes('DIRECT_CHAT_TAG_LIMIT')) {
+      return res.status(409).json({ success: false, message: 'Tag limit reached. Unpin one first.' });
+    }
+    next(error);
+  }
+});
+
+router.delete('/tags/:friendId/:tagId', protect, async (req, res, next) => {
+  try {
+    const userId = req.user.id;
+    const { friendId, tagId } = req.params;
+    const [userAId, userBId] = directPair(userId, friendId);
+    const tag = await prisma.directChatTag.findFirst({
+      where: { id: tagId, userAId, userBId },
+    });
+    if (!tag) return res.status(404).json({ success: false, message: 'Tag not found' });
+
+    await prisma.directChatTag.delete({ where: { id: tag.id } });
+    const io = req.app.get('io');
+    io?.to(`user:${userId}`).emit('tag:unpinned', { friendId, tagId: tag.id });
+    io?.to(`user:${friendId}`).emit('tag:unpinned', { friendId: userId, tagId: tag.id });
+    res.json({ success: true, tagId: tag.id });
+  } catch (error) {
+    next(error);
+  }
+});
+
+router.post('/scheduled/:messageId/send-now', protect, async (req, res, next) => {
+  try {
+    const message = await deliverScheduledMessage(req.params.messageId, req.user.id);
+    if (!message) {
+      return res.status(409).json({ success: false, message: 'Scheduled message is no longer pending' });
+    }
+    res.json({ success: true, message });
+  } catch (error) {
+    if (error?.statusCode === 403) {
+      return res.status(403).json({ success: false, message: 'Not authorized' });
+    }
+    next(error);
+  }
+});
+
 // @route   GET /api/direct-messages/unread-count
 // @desc    Get total unread message count across all conversations
 // @access  Private
@@ -291,6 +498,7 @@ router.get('/unread-count', protect, async (req, res, next) => {
       where: {
         toUserId: userId,
         read: false,
+        status: { notIn: ['scheduled', 'failed'] },
         OR: [
           { deletedFor: null },
           { NOT: { deletedFor: { contains: userId } } }
@@ -311,8 +519,11 @@ router.get('/:friendId', protect, async (req, res, next) => {
   try {
     const userId = req.user.id;
     const friendId = req.params.friendId;
-    const { last_id, limit = 100 } = req.query;
+    const { last_id, before, limit = 100, category } = req.query;
     const pageSize = Math.min(Math.max(parseInt(limit, 10) || 100, 1), 100);
+    if (category && !['media', 'links', 'docs'].includes(String(category))) {
+      return res.status(400).json({ success: false, message: 'Invalid message category' });
+    }
 
     // Verify relationship exists (accepted OR pending OR removed)
     const friendship = await prisma.friend.findFirst({
@@ -343,6 +554,12 @@ router.get('/:friendId', protect, async (req, res, next) => {
             { deletedFor: null },
             { NOT: { deletedFor: { contains: userId } } }
           ]
+        },
+        {
+          OR: [
+            { status: { notIn: ['scheduled', 'failed'] } },
+            { fromUserId: userId },
+          ]
         }
       ]
     };
@@ -360,6 +577,26 @@ router.get('/:friendId', protect, async (req, res, next) => {
         isDeltaSync = true;
         console.log(`[Delta Sync] DM ${friendId}: Fetching messages after ${last_id}`);
       }
+    } else if (before) {
+      const beforeDate = new Date(String(before));
+      if (Number.isNaN(beforeDate.getTime())) {
+        return res.status(400).json({ success: false, message: 'before must be a valid date' });
+      }
+      whereClause.AND.push({ createdAt: { lt: beforeDate } });
+    }
+
+    if (category === 'media') {
+      whereClause.AND.push({ mediaType: { in: ['image', 'video'] } });
+    } else if (category === 'docs') {
+      whereClause.AND.push({ mediaType: 'file' });
+    } else if (category === 'links') {
+      whereClause.AND.push({
+        OR: [
+          { content: { contains: 'http://' } },
+          { content: { contains: 'https://' } },
+          { content: { contains: 'www.' } },
+        ],
+      });
     }
 
     // Get messages using the properly built whereClause (includes delta sync + deletedFor filter)
@@ -377,45 +614,24 @@ router.get('/:friendId', protect, async (req, res, next) => {
 
     if (!isDeltaSync) messages.reverse();
 
-    // Mark messages from friend as read (idempotent) only if relationship is accepted.
-    // While pending/removed, we avoid toggling read state to reduce UI thrash.
-    if (friendship.status === 'accepted') {
-      const result = await prisma.directMessage.updateMany({
-        where: {
-          fromUserId: friendId,
-          toUserId: userId,
-          read: false
-        },
-        data: { read: true }
-      });
-
-      const markedNotifications = await markConversationNotificationsRead(userId, friendId);
-      const io = req.app.get('io');
-      if (io && result.count > 0) {
-        io.to(`user:${friendId}`).emit('dm:read', {
-          readBy: userId,
-          readAt: new Date().toISOString()
-        });
-      }
-      if (io && markedNotifications > 0) {
-        io.to(`user:${userId}`).emit(
-          'notification:counts',
-          await NotificationService.getUnreadSummary(userId),
-        );
-      }
-    }
-
     // Format for frontend
-    const formattedMessages = messages.map(m => ({
+    const formattedMessages = messages.map(m => {
+      const isRead = m.read || m.status === 'seen';
+      return {
       ...m,
       _id: m.id,
       message: m.content,
       sender: { ...m.fromUser, _id: m.fromUser.id },
       recipient: { ...m.toUser, _id: m.toUser.id },
-      isRead: m.read,
+      isRead,
+      // The mobile cache renders this value directly after a history refresh.
+      // Without it a receipt received while the sender was away regressed to a
+      // single tick, despite `deliveredAt` / `read` being correct in the DB.
+      status: isRead ? 'seen' : m.status || (m.deliveredAt ? 'delivered' : 'sent'),
       replyTo: m.replyToText ? { _id: m.replyToId, message: m.replyToText } : null,
       reactions: parseReactions(m.reactions)
-    }));
+      };
+    });
 
     res.json({ 
       success: true, 
@@ -454,14 +670,13 @@ router.put('/read/:friendId', protect, async (req, res, next) => {
       where: {
         fromUserId: friendId,
         toUserId: userId,
-        read: false
+        read: false,
+        status: { in: ['sending', 'sent', 'delivered'] },
       },
-      data: { read: true }
+      data: { status: 'seen', read: true }
     });
 
-    const markedNotifications = result.count > 0
-      ? await markConversationNotificationsRead(userId, friendId)
-      : 0;
+    const markedNotifications = await markConversationNotificationsRead(userId, friendId);
 
     // Notify sender via socket
     const io = req.app.get('io');
@@ -502,9 +717,10 @@ router.post('/delivered', protect, async (req, res, next) => {
         id: { in: clean },
         toUserId: userId,
         read: false,
+        status: { in: ['sending', 'sent'] },
         deliveredAt: null,
       },
-      select: { id: true, fromUserId: true },
+      select: { id: true, fromUserId: true, clientMessageId: true },
     });
     if (messages.length === 0) {
       return res.json({ success: true, delivered: 0 });
@@ -537,9 +753,89 @@ router.post('/delivered', protect, async (req, res, next) => {
         id: { in: eligibleIds },
         toUserId: userId,
         read: false,
+        status: { in: ['sending', 'sent'] },
         deliveredAt: null,
       },
-      data: { deliveredAt },
+      data: { status: 'delivered', deliveredAt },
+    });
+
+    if (result.count > 0) {
+      const bySender = new Map();
+      eligibleMessages.forEach(message => {
+        if (!bySender.has(message.fromUserId)) bySender.set(message.fromUserId, []);
+        bySender.get(message.fromUserId).push(message);
+      });
+
+      const io = req.app.get('io');
+      bySender.forEach((messagesForSender, senderId) => {
+        io?.to(`user:${senderId}`).emit('dm:delivered', {
+          messageIds: messagesForSender.map(message => message.id),
+          clientMessageIds: messagesForSender
+            .map(message => message.clientMessageId)
+            .filter(Boolean),
+          by: userId,
+          deliveredAt: deliveredAt.toISOString(),
+        });
+      });
+    }
+
+    return res.json({ success: true, delivered: result.count });
+  } catch (error) {
+    next(error);
+  }
+});
+
+// @route   PUT /api/direct-messages/status
+// @desc    Mark messages as seen/read by the current user (conversation participant)
+// @access  Private
+router.put('/status', protect, async (req, res, next) => {
+  try {
+    const userId = req.user.id;
+    const ids = Array.isArray(req.body?.messageIds) ? req.body.messageIds : [];
+    const clean = [...new Set(ids.filter(id => typeof id === 'string' && id.length > 0))].slice(0, 200);
+    if (clean.length === 0) {
+      return res.status(400).json({ success: false, message: 'messageIds is required' });
+    }
+
+    const messages = await prisma.directMessage.findMany({
+      where: {
+        id: { in: clean },
+        toUserId: userId,
+        status: { in: ['sending', 'sent', 'delivered'] },
+      },
+      select: { id: true, fromUserId: true, status: true },
+    });
+    if (messages.length === 0) {
+      return res.json({ success: true, seen: 0 });
+    }
+
+    const senderIds = [...new Set(messages.map(message => message.fromUserId))];
+    const blocks = await prisma.userBlock.findMany({
+      where: {
+        OR: [
+          { blockerId: userId, blockedId: { in: senderIds } },
+          { blockedId: userId, blockerId: { in: senderIds } },
+        ],
+      },
+      select: { blockerId: true, blockedId: true },
+    });
+    const blockedIds = new Set(blocks.map(block =>
+      block.blockerId === userId ? block.blockedId : block.blockerId,
+    ));
+    const eligibleMessages = messages.filter(message => !blockedIds.has(message.fromUserId));
+    if (eligibleMessages.length === 0) {
+      return res.json({ success: true, seen: 0 });
+    }
+
+    // Mark as seen/read
+    const seenAt = new Date();
+    const result = await prisma.directMessage.updateMany({
+      where: {
+        id: { in: eligibleMessages.map(message => message.id) },
+        toUserId: userId,
+        status: { in: ['sending', 'sent', 'delivered'] },
+      },
+      data: { status: 'seen', read: true },
     });
 
     if (result.count > 0) {
@@ -551,15 +847,15 @@ router.post('/delivered', protect, async (req, res, next) => {
 
       const io = req.app.get('io');
       bySender.forEach((messageIds, senderId) => {
-        io?.to(`user:${senderId}`).emit('dm:delivered', {
+        io?.to(`user:${senderId}`).emit('dm:seen', {
           messageIds,
           by: userId,
-          deliveredAt: deliveredAt.toISOString(),
+          seenAt: seenAt.toISOString(),
         });
       });
     }
 
-    return res.json({ success: true, delivered: result.count });
+    return res.json({ success: true, seen: result.count });
   } catch (error) {
     next(error);
   }
@@ -697,26 +993,79 @@ router.delete('/:friendId', protect, async (req, res, next) => {
 // @route   POST /api/direct-messages/:friendId
 // @desc    Send message to friend
 // @access  Private
-router.post('/:friendId', protect, async (req, res, next) => {
+router.post('/:friendId', protect, validate(sendDirectMessageSchema), async (req, res, next) => {
   try {
-    const { message, replyTo, mediaUrl, mediaType, mediaName, mediaSize, forwardId } = req.body;
+    const { message, replyTo, mediaUrl, mediaType, mediaName, mediaSize, forwardId, clientMessageId, linkPreview, habitShare, scheduledFor, kind = 'text', payload } = req.body;
     const userId = req.user.id;
     const friendId = req.params.friendId;
+
+    if (kind !== 'text' && !cardPayloadSchemas[kind]) {
+      return res.status(400).json({ success: false, message: 'Unsupported message kind' });
+    }
+    let cardPayload = null;
+    if (kind !== 'text') {
+      const validation = cardPayloadSchemas[kind].validate(payload, { abortEarly: false, stripUnknown: true });
+      if (validation.error) {
+        return res.status(400).json({ success: false, message: 'Invalid card payload' });
+      }
+      cardPayload = validation.value;
+    }
+
+    let scheduledDate = null;
+    if (scheduledFor) {
+      scheduledDate = new Date(scheduledFor);
+      const latestAllowed = Date.now() + 30 * 24 * 60 * 60 * 1000;
+      if (Number.isNaN(scheduledDate.getTime()) || scheduledDate.getTime() < Date.now() + 30_000 || scheduledDate.getTime() > latestAllowed) {
+        return res.status(400).json({ success: false, message: 'Schedule time must be between 30 seconds and 30 days from now' });
+      }
+      if (mediaUrl || forwardId || habitShare || kind !== 'text') {
+        return res.status(400).json({ success: false, message: 'Only text messages can be scheduled' });
+      }
+    }
 
     if (userId === friendId) {
       return res.status(400).json({ success: false, message: 'You cannot message yourself' });
     }
+    if (clientMessageId !== undefined &&
+      (typeof clientMessageId !== 'string' || clientMessageId.trim().length === 0 || clientMessageId.length > 100)) {
+      return res.status(400).json({ success: false, message: 'clientMessageId must be a string of 1 to 100 characters' });
+    }
 
-    // Forwarding: the server resolves the source and copies its body and media, so
-    // the client only sends the id. `forwarded` is derived from the source's
-    // owner, so it can be neither forged nor stripped. Your own message forwarded
-    // stays unlabelled, because it is still yours.
+    if (clientMessageId) {
+      const existing = await prisma.directMessage.findUnique({
+        where: {
+          fromUserId_clientMessageId: { fromUserId: userId, clientMessageId },
+        },
+        include: {
+          fromUser: { select: { id: true, username: true } },
+          toUser: { select: { id: true, username: true } },
+        },
+      });
+      if (existing) {
+        if (existing.toUserId !== friendId) {
+          return res.status(409).json({
+            success: false,
+            code: 'IDEMPOTENCY_KEY_CONFLICT',
+            message: 'This client message ID was already used for another recipient',
+          });
+        }
+        return res.json({ success: true, message: formatDirectMessage(existing) });
+      }
+    }
+
+    // Forwarding follows WhatsApp's privacy model: copy the content, not the
+    // original sender or chat identity, and mark every forwarded copy.
     let text = typeof message === 'string' ? message.trim() : '';
     let finalMediaUrl = mediaUrl || null;
     let finalMediaType = mediaType || null;
     let finalMediaName = mediaName || null;
     let finalMediaSize = typeof mediaSize === 'number' ? mediaSize : null;
+    let finalKind = kind;
+    let finalPayload = cardPayload;
+    let finalLinkPreview = linkPreview || null;
+    let finalHabitShare = habitShare || null;
     let isForwarded = false;
+    let finalForwardCount = 0;
 
     if (forwardId) {
       // Attachment and forwardId are mutually exclusive: a forward takes its body
@@ -736,27 +1085,28 @@ router.post('/:friendId', protect, async (req, res, next) => {
           select: {
             content: true, mediaUrl: true, mediaType: true,
             mediaName: true, mediaSize: true, userId: true, roomId: true,
+            kind: true, payload: true, linkPreview: true, habitShare: true,
+            forwardCount: true, deletedFor: true, createdAt: true, expiresAt: true,
           },
         }),
-        prisma.directMessage.findUnique({
-          where: { id: forwardId },
-          // fromUserId, not senderId: that field does not exist on the model, and
-          // the typo made every forward sourced from a DM throw at this query.
+        prisma.directMessage.findFirst({
+          where: {
+            id: forwardId,
+            OR: [
+              { fromUserId: userId },
+              { toUserId: userId },
+            ],
+          },
           select: {
             content: true, mediaUrl: true, mediaType: true,
-            mediaName: true, mediaSize: true, fromUserId: true,
+            mediaName: true, mediaSize: true, fromUserId: true, toUserId: true,
+            kind: true, payload: true, linkPreview: true, habitShare: true,
+            forwardCount: true, deletedFor: true, status: true,
           },
         }),
       ]);
 
-      const source = roomSource || dmSource;
-      if (!source) {
-        return res.status(404).json({ success: false, message: 'Message to forward was not found.' });
-      }
-
-      // A room message may only be forwarded out by someone who can actually read
-      // that room. Without this, a former member holding an old message id could
-      // pull room content into a DM, bypassing the read restriction entirely.
+      let readableRoomSource = null;
       if (roomSource) {
         const [membership, roomOwner] = await Promise.all([
           prisma.roomMember.findUnique({
@@ -765,37 +1115,44 @@ router.post('/:friendId', protect, async (req, res, next) => {
           }),
           prisma.room.findUnique({
             where: { id: roomSource.roomId },
-            select: { ownerId: true },
+            select: { ownerId: true, chatRetentionDays: true },
           }),
         ]);
         const isMember = membership?.status === 'active' || roomOwner?.ownerId === userId;
-        if (!isMember) {
-          return res.status(403).json({
-            success: false,
-            message: 'You cannot forward messages from a room you are not a member of',
-          });
+        if (
+          isMember
+          && !hasDeletedFor(roomSource.deletedFor, userId)
+          && !isRoomRecordExpired(roomSource, roomOwner?.chatRetentionDays)
+        ) {
+          readableRoomSource = roomSource;
         }
       }
 
-      const ownerId = roomSource ? roomSource.userId : dmSource.fromUserId;
+      const readableDmSource = dmSource
+        && !hasDeletedFor(dmSource.deletedFor, userId)
+        && !['scheduled', 'failed'].includes(dmSource.status)
+        ? dmSource
+        : null;
+      const source = readableRoomSource || readableDmSource;
+      if (!source) {
+        return res.status(404).json({ success: false, message: 'Message to forward was not found.' });
+      }
+
       text = source.content || '';
       finalMediaUrl = source.mediaUrl;
       finalMediaType = source.mediaType;
       finalMediaName = source.mediaName;
       finalMediaSize = source.mediaSize;
-      isForwarded = ownerId !== userId;
-
-      // Track how often a message has travelled. Nothing reads this yet; it exists
-      // so a "Forwarded many times" label can be added later without a migration.
-      const counter = roomSource ? prisma.chatMessage : prisma.directMessage;
-      await counter.update({
-        where: { id: forwardId },
-        data: { forwardCount: { increment: 1 } },
-      }).catch(() => { /* counting is best-effort and must never fail a forward */ });
+      finalKind = source.kind || 'text';
+      finalPayload = parseJsonField(source.payload);
+      finalLinkPreview = parseJsonField(source.linkPreview);
+      finalHabitShare = parseJsonField(source.habitShare);
+      isForwarded = true;
+      finalForwardCount = Math.max(0, source.forwardCount || 0) + 1;
     }
 
     // Text is optional only when the message carries a photo or document.
-    if (text.length === 0 && !finalMediaUrl) {
+    if (text.length === 0 && !finalMediaUrl && !finalPayload && !finalHabitShare) {
       return res.status(400).json({ success: false, message: 'Message cannot be empty' });
     }
     if (finalMediaUrl && !finalMediaType) {
@@ -819,13 +1176,13 @@ router.post('/:friendId', protect, async (req, res, next) => {
         ]
       }
     });
+    if (scheduledDate && friendship?.status !== 'accepted') {
+      return res.status(403).json({ success: false, message: 'Scheduled messages require an accepted friendship' });
+    }
 
-    // WhatsApp-style message requests:
-    // - If accepted: send normally
-    // - If pending: requester can send up to 2 messages, recipient cannot send until accepted
-    // - If removed/rejected/no row: create/convert to pending and allow requester to send up to 2
-    const MAX_PENDING_MESSAGES = 2;
-    const now = new Date();
+    // A non-friend may send one introductory message while the request is pending.
+    const MAX_PENDING_MESSAGES = 1;
+    let isPendingIntroMessage = false;
 
     // Helper: ensure pending request exists where current user is requester
     const ensurePendingFromMe = async () => {
@@ -836,37 +1193,38 @@ router.post('/:friendId', protect, async (req, res, next) => {
         return { ok: true };
       }
 
-      if (friendship && (friendship.status === 'removed' || friendship.status === 'rejected')) {
+      if (friendship && friendship.status === 'ignored' && friendship.ignoredUntil > new Date()) {
+        return { ok: false, error: 'PENDING_LIMIT' };
+      }
+
+      if (friendship && ['removed', 'rejected', 'ignored'].includes(friendship.status)) {
         friendship = await prisma.friend.update({
           where: { id: friendship.id },
-          data: { fromUserId: userId, toUserId: friendId, status: 'pending', message: null }
+          data: { fromUserId: userId, toUserId: friendId, status: 'pending', message: null, ignoredUntil: null, source: 'message' }
         });
       }
 
       if (!friendship) {
-        friendship = await prisma.friend.create({
-          data: { fromUserId: userId, toUserId: friendId, status: 'pending', message: null }
-        });
-      }
-
-      // Emit request events (recipient sees banner, sender gets confirmation)
-      const io = req.app.get('io');
-      if (io) {
-        io.to(`user:${friendId}`).emit('friend:request', {
-          request: { ...friendship, _id: friendship.id },
-          requester: { _id: userId, username: req.user.username },
-          message: null
-        });
-        const recipient = await prisma.user.findUnique({
-          where: { id: friendId },
-          select: { username: true }
-        }).catch(() => null);
-
-        io.to(`user:${userId}`).emit('friend:request_sent', {
-          request: { ...friendship, _id: friendship.id },
-          recipientId: friendId,
-          recipientUsername: recipient?.username || 'User'
-        });
+        try {
+          friendship = await prisma.friend.create({
+            data: { fromUserId: userId, toUserId: friendId, status: 'pending', message: null, source: 'message' }
+          });
+        } catch (error) {
+          if (error?.code !== 'P2002') throw error;
+          friendship = await prisma.friend.findFirst({
+            where: {
+              OR: [
+                { fromUserId: userId, toUserId: friendId },
+                { fromUserId: friendId, toUserId: userId },
+              ],
+            },
+          });
+          if (!friendship) throw error;
+          if (friendship.status === 'pending' && friendship.fromUserId !== userId) {
+            return { ok: false, error: 'WAITING_FOR_YOU_TO_ACCEPT' };
+          }
+          if (friendship.status !== 'pending' && friendship.status !== 'accepted') throw error;
+        }
       }
 
       return { ok: true };
@@ -881,24 +1239,37 @@ router.post('/:friendId', protect, async (req, res, next) => {
         return res.status(403).json({ success: false, code: ensured.error });
       }
 
-      // Enforce 2-message limit for requester during pending
-      const since = friendship.updatedAt || friendship.createdAt;
-      const sentCount = await prisma.directMessage.count({
-        where: {
-          fromUserId: userId,
-          toUserId: friendId,
-          createdAt: { gte: since }
+      if (friendship.status !== 'accepted') {
+        // A message attached to the request already consumed the single intro slot.
+        if (
+          friendship.firstMessageSentAt ||
+          (friendship.source === 'message' && friendship.message)
+        ) {
+          return res.status(403).json({
+            success: false,
+            code: 'PENDING_LIMIT',
+            message: 'Waiting for acceptance',
+          });
         }
-      });
-      if (sentCount >= MAX_PENDING_MESSAGES) {
-        return res.status(403).json({ success: false, code: 'PENDING_LIMIT', message: 'Waiting for acceptance' });
+
+        // Enforce the single introductory message for the requester while pending.
+        const since = friendship.createdAt;
+        const sentCount = await prisma.directMessage.count({
+          where: {
+            fromUserId: userId,
+            toUserId: friendId,
+            createdAt: { gte: since }
+          }
+        });
+        if (sentCount >= MAX_PENDING_MESSAGES) {
+          return res.status(403).json({ success: false, code: 'PENDING_LIMIT', message: 'Waiting for acceptance' });
+        }
+        isPendingIntroMessage = sentCount === 0;
       }
     }
 
     // Resolve the quoted message so replies to attachments carry a label too.
-    let replyToText = null;
-    let replyToMediaType = null;
-    let replyToMediaName = null;
+    let replySnapshot = null;
     if (replyTo) {
       const replyMsg = await prisma.directMessage.findFirst({
         where: {
@@ -908,47 +1279,176 @@ router.post('/:friendId', protect, async (req, res, next) => {
             { fromUserId: friendId, toUserId: userId },
           ],
         },
-        select: { content: true, mediaType: true, mediaName: true }
+        select: {
+          content: true,
+          mediaUrl: true,
+          mediaType: true,
+          mediaName: true,
+          habitShare: true,
+          kind: true,
+          payload: true,
+          fromUserId: true,
+          fromUser: { select: { username: true } },
+        }
       });
-      replyToText = replyMsg?.content?.substring(0, 100) || null; // Limit to 100 chars
-      replyToMediaType = replyMsg?.mediaType || null;
-      replyToMediaName = replyMsg?.mediaName || null;
+      if (!replyMsg) {
+        return res.status(404).json({ success: false, message: 'The message being replied to is unavailable' });
+      }
+      replySnapshot = buildReplySnapshot(replyMsg, {
+        id: replyMsg.fromUserId,
+        name: replyMsg.fromUser?.username,
+      });
     }
 
-    const dm = await prisma.directMessage.create({
+    let dm;
+    const createMessage = database => database.directMessage.create({
       data: {
         fromUserId: userId,
         toUserId: friendId,
+        clientMessageId: clientMessageId || null,
+        // Client status is never authoritative: saving the message confirms "sent".
+        status: scheduledDate ? 'scheduled' : 'sent',
+        kind: finalKind,
+        payload: serializeJsonField(finalPayload, isSQLite),
         content: text,
         forwarded: isForwarded,
+        forwardCount: finalForwardCount,
         read: false,
         replyToId: replyTo || null,
-        replyToText: replyToText,
-        replyToMediaType: replyToMediaType,
-        replyToMediaName: replyToMediaName,
+        replyToText: replySnapshot?.text || null,
+        replyToMediaType: replySnapshot?.mediaType || null,
+        replyToMediaName: replySnapshot?.mediaName || null,
+        replyToSenderId: replySnapshot?.senderId || null,
+        replyToSenderName: replySnapshot?.senderName || null,
+        replyToKind: replySnapshot?.kind || null,
+        replyToThumb: replySnapshot?.thumb || null,
         mediaUrl: finalMediaUrl,
         mediaType: finalMediaType,
         mediaName: finalMediaName,
-        mediaSize: finalMediaSize
+        mediaSize: finalMediaSize,
+        linkPreview: serializeJsonField(finalLinkPreview, isSQLite),
+        habitShare: serializeJsonField(finalHabitShare, isSQLite),
+        scheduledFor: scheduledDate,
       },
       include: {
         fromUser: { select: { id: true, username: true } },
         toUser: { select: { id: true, username: true } }
       }
     });
-
-    // Format for frontend
-    const formattedDm = {
-      ...dm,
-      _id: dm.id,
-      message: dm.content,
-      sender: { ...dm.fromUser, _id: dm.fromUser.id },
-      recipient: { ...dm.toUser, _id: dm.toUser.id },
-      replyTo: replyToText ? { _id: replyTo, message: replyToText } : null
+    const createAndRegisterMessage = async database => {
+      const created = await createMessage(database);
+      if (finalMediaUrl) {
+        await registerMessageMedia(database, {
+          messageId: created.id,
+          messageType: 'direct',
+          mediaUrl: finalMediaUrl,
+          mediaType: finalMediaType,
+          mediaSize: finalMediaSize,
+          uploadedById: userId,
+          recipientIds: [friendId],
+        });
+      }
+      return created;
     };
+    try {
+      if (isPendingIntroMessage) {
+        dm = await prisma.$transaction(async transaction => {
+          const claimed = await transaction.friend.updateMany({
+            where: {
+              id: friendship.id,
+              status: 'pending',
+              firstMessageSentAt: null,
+            },
+            data: {
+              firstMessageSentAt: new Date(),
+              message: text,
+            },
+          });
+          if (claimed.count !== 1) {
+            throw Object.assign(new Error('The introductory message was already sent'), {
+              code: 'PENDING_LIMIT',
+            });
+          }
+          return createAndRegisterMessage(transaction);
+        });
+      } else if (finalMediaUrl) {
+        dm = await prisma.$transaction(createAndRegisterMessage);
+      } else {
+        dm = await createMessage(prisma);
+      }
+    } catch (error) {
+      if (error?.code === 'PENDING_LIMIT') {
+        if (clientMessageId) {
+          const existing = await prisma.directMessage.findUnique({
+            where: {
+              fromUserId_clientMessageId: { fromUserId: userId, clientMessageId },
+            },
+            include: {
+              fromUser: { select: { id: true, username: true } },
+              toUser: { select: { id: true, username: true } },
+            },
+          });
+          if (existing) {
+            if (existing.toUserId !== friendId) {
+              return res.status(409).json({
+                success: false,
+                code: 'IDEMPOTENCY_KEY_CONFLICT',
+                message: 'This client message ID was already used for another recipient',
+              });
+            }
+            return res.json({ success: true, message: formatDirectMessage(existing) });
+          }
+        }
+        return res.status(403).json({
+          success: false,
+          code: 'PENDING_LIMIT',
+          message: 'Waiting for acceptance',
+        });
+      }
+      if (clientMessageId && error?.code === 'P2002') {
+        const existing = await prisma.directMessage.findUnique({
+          where: {
+            fromUserId_clientMessageId: { fromUserId: userId, clientMessageId },
+          },
+          include: {
+            fromUser: { select: { id: true, username: true } },
+            toUser: { select: { id: true, username: true } },
+          },
+        });
+        if (existing) {
+          if (existing.toUserId !== friendId) {
+            return res.status(409).json({
+              success: false,
+              code: 'IDEMPOTENCY_KEY_CONFLICT',
+              message: 'This client message ID was already used for another recipient',
+            });
+          }
+          return res.json({ success: true, message: formatDirectMessage(existing) });
+        }
+      }
+      throw error;
+    }
+
+    const formattedDm = formatDirectMessage(dm);
+
+    if (scheduledDate) {
+      return res.json({ success: true, message: formattedDm, scheduled: true });
+    }
 
     // Emit socket event
     const io = req.app.get('io');
+    if (io && isPendingIntroMessage) {
+      io.to(`user:${friendId}`).emit('friend:request', {
+        request: {
+          ...friendship,
+          message: text,
+          firstMessageSentAt: dm.createdAt,
+          _id: friendship.id,
+        },
+        requester: { _id: userId, username: req.user.username },
+        message: text,
+      });
+    }
     if (io) {
       io.to(`user:${friendId}`).emit('new_direct_message', formattedDm);
     }
@@ -959,10 +1459,33 @@ router.post('/:friendId', protect, async (req, res, next) => {
     });
 
     if (!preference?.muted) {
-      const attachmentLabel = mediaType === 'image' ? 'Sent a photo' : 'Sent a document';
+      const attachmentLabel = finalMediaType === 'image'
+        ? 'Sent a photo'
+        : finalMediaType === 'audio'
+          ? 'Sent a voice note'
+          : finalMediaType === 'video'
+            ? 'Sent a video'
+            : 'Sent a document';
+      const cardLabel = finalKind === 'task'
+        ? `Shared task: ${finalPayload.title}`
+        : finalKind === 'focus'
+          ? 'Invited you to a focus sprint'
+          : finalKind === 'thanks'
+            ? 'Sent thanks'
+            : null;
       const preview = text.length > 50
         ? `${text.substring(0, 50)}...`
-        : (text || attachmentLabel);
+        : (text || cardLabel || attachmentLabel);
+      const activeRecipientSocket = io?.isUserOnline
+        ? io.isUserOnline(friendId)
+        : io
+          ? await io.in(`user:${friendId}`).fetchSockets().then(sockets => sockets.length > 0).catch(error => {
+            logger.warn('Unable to verify recipient socket state; suppressing message push', {
+              error: error?.message,
+            });
+            return true;
+          })
+          : false;
       await NotificationService.createNotification({
         recipientId: friendId,
         type: 'direct_message',
@@ -976,14 +1499,17 @@ router.post('/:friendId', protect, async (req, res, next) => {
           senderUsername: req.user.username,
         },
       });
-
-      PushNotificationService.notifyDirectMessage(
-        friendId,
-        req.user.username,
-        preview,
-        userId,
-        dm.id,
-      ).catch(() => logger.error('Push notification failed for direct message'));
+      if (!activeRecipientSocket) {
+        PushNotificationService.notifyDirectMessage(
+          friendId,
+          req.user.username,
+          preview,
+          userId,
+          dm.id,
+          finalMediaUrl,
+          finalMediaType,
+        ).catch(() => logger.error('Push notification failed for direct message'));
+      }
     }
 
     fireTrophyCheck(userId);

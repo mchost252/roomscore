@@ -165,9 +165,93 @@ describe('notification delivery policy', () => {
       }),
     );
     expect(JSON.parse(global.fetch.mock.calls[0][1].body)).toEqual(expect.objectContaining({
-      channelId: 'krios-default',
+      channelId: 'krios-activity',
       sound: 'default',
     }));
+  });
+
+  test('maps rich images to the Expo payload shape', async () => {
+    prisma.user.findUnique.mockResolvedValue({
+      notificationPreferences: JSON.stringify({ enabled: true }),
+    });
+    prisma.pushDevice.findMany.mockResolvedValue([{
+      id: 'device-1',
+      platform: 'android',
+      token: 'ExponentPushToken[test-token]',
+      subscription: null,
+    }]);
+    global.fetch = jest.fn().mockResolvedValue({
+      ok: true,
+      json: jest.fn().mockResolvedValue({ data: { status: 'ok', id: 'ticket-1' } }),
+    });
+
+    await PushNotificationService.sendToUser('user-1', {
+      title: 'Milestone',
+      body: 'Seven days, still shining.',
+      image: 'https://cdn.example.com/streak.png',
+      tag: 'web-only-tag',
+      renotify: true,
+      categoryId: 'message',
+      data: { type: 'streak_milestone' },
+    });
+
+    const expoMessage = JSON.parse(global.fetch.mock.calls[0][1].body);
+    expect(expoMessage).toEqual(expect.objectContaining({
+      richContent: { image: 'https://cdn.example.com/streak.png' },
+      categoryId: 'message',
+    }));
+    expect(expoMessage).not.toHaveProperty('tag');
+    expect(expoMessage).not.toHaveProperty('renotify');
+  });
+
+  test('includes the direct conversation id in message push data', async () => {
+    const sendToUser = jest.spyOn(PushNotificationService, 'sendToUser').mockResolvedValue({ success: true });
+
+    try {
+      await PushNotificationService.notifyDirectMessage(
+        'recipient-1',
+        'Sender',
+        'Hello',
+        'sender-1',
+        'message-1',
+      );
+
+      expect(sendToUser).toHaveBeenCalledWith('recipient-1', expect.objectContaining({
+        data: expect.objectContaining({
+          chat_id: 'sender-1',
+          conversationId: 'sender-1',
+          messageId: 'message-1',
+        }),
+      }));
+    } finally {
+      sendToUser.mockRestore();
+    }
+  });
+
+  test('does not fallback-push reactions that use the dedicated reaction payload', async () => {
+    prisma.notification.create.mockResolvedValue({
+      id: 'notification-1',
+      userId: 'recipient-1',
+      type: 'reaction_received',
+      data: {},
+      read: false,
+    });
+    const sendToUser = jest.spyOn(PushNotificationService, 'sendToUser').mockResolvedValue({ success: true });
+
+    try {
+      await NotificationService.createNotification({
+        recipientId: 'recipient-1',
+        type: 'reaction_received',
+        title: 'New reaction',
+        message: 'Sender reacted',
+        entityId: 'message-1',
+        occurrence: 'reaction-1',
+      });
+
+      expect(sendToUser).not.toHaveBeenCalled();
+    } finally {
+      sendToUser.mockRestore();
+    }
   });
 
   test('rejects Expo error tickets and disables devices that are no longer registered', async () => {
@@ -241,6 +325,26 @@ describe('notification delivery policy', () => {
       longestStreak: 5,
       activityDate: '2026-01-02',
     }));
+  });
+
+  test('does not roll back a newer streak date when queued offline activity arrives late', async () => {
+    prisma.user.findUnique.mockResolvedValue({
+      streak: 6,
+      longestStreak: 6,
+      lastStreakDate: new Date('2026-01-03T12:00:00.000Z'),
+    });
+
+    await expect(recordDailyActivity({
+      userId: 'user-1',
+      timezone: 'UTC',
+      occurredAt: new Date('2026-01-02T12:00:00.000Z'),
+    })).resolves.toEqual(expect.objectContaining({
+      changed: false,
+      streak: 6,
+      longestStreak: 6,
+      activityDate: '2026-01-02',
+    }));
+    expect(prisma.user.updateMany).not.toHaveBeenCalled();
   });
 
   test('routes room activity notification types to the correct categories', () => {

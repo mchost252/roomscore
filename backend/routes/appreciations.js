@@ -138,7 +138,7 @@ router.post('/:roomId', protect, isRoomMember, async (req, res) => {
         data: { roomId, senderId: req.user.id, senderUsername: req.user.username, type }
       });
     } catch (notifyErr) {
-      logger.warn('Failed to create appreciation notification:', notifyErr.message);
+      logger.warn('Failed to create appreciation notification');
     }
 
     logger.info('Room appreciation recorded');
@@ -165,6 +165,15 @@ router.post('/:roomId', protect, isRoomMember, async (req, res) => {
 router.get('/:roomId/user/:userId', protect, isRoomMember, async (req, res) => {
   try {
     const { roomId, userId } = req.params;
+    const isActiveRoomMember = req.room.members.some(member =>
+      member.userId === userId && member.status === 'active',
+    );
+    if (!isActiveRoomMember) {
+      return res.status(404).json({
+        success: false,
+        message: 'User is not a member of this room'
+      });
+    }
     
     const windowStart = getUtcDayStart();
     const windowEnd = getUtcNextDayStart();

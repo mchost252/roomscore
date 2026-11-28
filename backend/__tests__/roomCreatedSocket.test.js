@@ -1,14 +1,19 @@
+const mockPrisma = {
+  room: { create: jest.fn(), update: jest.fn(), findMany: jest.fn(), findFirst: jest.fn() },
+  roomMember: { findMany: jest.fn(), create: jest.fn() },
+  roomRetentionChange: { count: jest.fn().mockResolvedValue(0), create: jest.fn().mockResolvedValue({}) },
+  chatMessage: { create: jest.fn().mockResolvedValue({}) },
+  $transaction: jest.fn(callback => callback(mockPrisma)),
+};
+
 jest.mock('../config/database', () => ({
-  prisma: {
-    room: { create: jest.fn(), update: jest.fn(), findMany: jest.fn(), findFirst: jest.fn() },
-    roomMember: { findMany: jest.fn(), create: jest.fn() },
-  },
+  prisma: mockPrisma,
 }));
 
 jest.mock('../middleware/auth', () => {
   const pass = (req, res, next) => next();
   const roomAdmin = (req, res, next) => {
-    req.room = { id: 'room-1', chatLocked: false };
+    req.room = { id: 'room-1', chatRetentionDays: 3, chatLocked: false };
     next();
   };
   return {

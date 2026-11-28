@@ -20,7 +20,7 @@ if (isProduction) {
     transports.push(new winston.transports.File({ filename: `${logDir}/error.log`, level: 'error' }));
     transports.push(new winston.transports.File({ filename: `${logDir}/combined.log` }));
   } catch (e) {
-    console.warn('⚠️ File logging unavailable, falling back to console:', e.message);
+    console.warn('File logging unavailable, falling back to console');
   }
   transports.push(new winston.transports.Console({
     format: winston.format.combine(

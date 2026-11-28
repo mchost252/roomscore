@@ -1,5 +1,6 @@
 const GoogleStrategy = require('passport-google-oauth20').Strategy;
 const { prisma } = require('./database');
+const { isEmailBlocked } = require('../utils/deletedAccountEmail');
 
 module.exports = function(passport) {
   // Only configure Google OAuth if credentials are provided
@@ -31,10 +32,23 @@ module.exports = function(passport) {
       {
         clientID: googleClientId,
         clientSecret: googleClientSecret,
-        callbackURL: process.env.GOOGLE_CALLBACK_URL
+        callbackURL: process.env.GOOGLE_CALLBACK_URL,
+        state: true
       },
       async (accessToken, refreshToken, profile, done) => {
         try {
+          const googleEmail = profile.emails?.[0]?.value;
+          if (googleEmail) {
+            const normalizedGoogleEmail = googleEmail.trim().toLowerCase();
+            const emailBlocked = await isEmailBlocked(normalizedGoogleEmail);
+            if (emailBlocked) {
+              const err = new Error('This email belongs to a deleted account. Contact Krios support to use it again.');
+              err.status = 403;
+              err.code = 'ACCOUNT_EMAIL_BLOCKED';
+              return done(err);
+            }
+          }
+
           // Check if user already exists
           let user = await prisma.user.findUnique({
             where: { googleId: profile.id }

@@ -11,12 +11,25 @@ datasource db {
   directUrl = env("DIRECT_DATABASE_URL")
 }
 
+// ==================== DELETED ACCOUNT EMAILS ====================
+// HMAC of the normalized email of every deleted account. Register, login and Google
+// sign-up refuse these until an admin removes the row (scripts/unblock-email.js).
+model DeletedAccountEmail {
+  id        String   @id @default(cuid())
+  emailHash String   @unique
+  deletedAt DateTime @default(now())
+}
+
 // ==================== USER ====================
 model User {
   id                    String    @id @default(cuid())
   email                 String    @unique
   password              String?
+  tokenVersion          Int       @default(0) // Bumped to revoke every issued refresh token
+  displayName           String?
+  displayNameNormalized String?
   username              String    @unique
+  usernameChangedAt     DateTime?   // For 30-day change limit (Plan 1 §4)
   googleId              String?   @unique
   avatar                String?
   coverImage            String?
@@ -41,6 +54,7 @@ model User {
   // Relations
   ownedRooms            Room[]              @relation("RoomOwner")
   roomMemberships       RoomMember[]
+  roomRetentionChanges RoomRetentionChange[]
   sentRoomInvitations   RoomInvitation[] @relation("RoomInvitationSender")
   receivedRoomInvitations RoomInvitation[] @relation("RoomInvitationRecipient")
   taskCompletions       TaskCompletion[]
@@ -50,6 +64,7 @@ model User {
   sentNudges            Nudge[]
   sentFriendRequests    Friend[]            @relation("FriendRequestFrom")
   receivedFriendRequests Friend[]           @relation("FriendRequestTo")
+  uploadedMedia          MediaFile[]         @relation("MediaFileUploader")
   notifications         Notification[]
   pushDevices           PushDevice[]
   sentDirectMessages    DirectMessage[]     @relation("DirectMessageFrom")
@@ -63,15 +78,87 @@ model User {
   focusSessions         FocusSession[]
   taskAssignments       RoomTaskAssignment[]
   assignedTasks         RoomTaskAssignment[]   @relation("UserAssignments")
-conversationPreferences ConversationPreference[]
+  conversationPreferences ConversationPreference[]
+  chatTagsAsUserA        DirectChatTag[] @relation("DirectChatTagUserA")
+  chatTagsAsUserB        DirectChatTag[] @relation("DirectChatTagUserB")
+  pinnedChatTags         DirectChatTag[] @relation("DirectChatTagPinner")
   userTrophies           UserTrophy[]
   blocksInitiated        UserBlock[] @relation("BlocksInitiated")
   blocksReceived          UserBlock[] @relation("BlocksReceived")
+  friendInvites          FriendInvite[] @relation("FriendInviteInviter")
+  friendInvitesReceived  FriendInvite[] @relation("FriendInviteInvitee")
+  friendships            Friendship[] @relation("FriendshipUserA")
+  friendshipsB           Friendship[] @relation("FriendshipUserB")
+  blockedBy              Block[] @relation("Blocker")
+  blockedUsers           Block[] @relation("Blocked")
+  friendRequestsSent     FriendRequest[] @relation("FriendRequestSender")
+  friendRequestsReceived FriendRequest[] @relation("FriendRequestReceiver")
+  invitedById            String?
 
   @@index([email])
   @@index([username])
+  @@index([displayNameNormalized])
   @@index([googleId])
+  @@index([invitedById])
 }
+
+// ==================== FRIEND REQUEST ====================
+// A user-initiated connection request: pending | accepted | ignored.
+// source: search | room | invite | message
+// ignored_until: when an ignored request can be re-sent (7 days default)
+model FriendRequest {
+  id        String   @id @default(cuid())
+  senderId  String
+  receiverId String
+  status    String   @default("pending") // pending, accepted, ignored
+  source    String   @default("search") // search, room, invite, message
+  ignoredUntil DateTime?
+  createdAt DateTime @default(now())
+  resolvedAt DateTime?
+
+  sender   User @relation("FriendRequestSender", fields: [senderId], references: [id], onDelete: Cascade)
+  receiver User @relation("FriendRequestReceiver", fields: [receiverId], references: [id], onDelete: Cascade)
+
+  @@unique([senderId, receiverId])
+  @@index([senderId])
+  @@index([receiverId])
+  @@index([status])
+  @@index([source])
+}
+
+// ==================== FRIENDSHIP ====================
+// Accepted mutual connection. user_a < user_b so each pair exists once.
+model Friendship {
+  id        String   @id @default(cuid())
+  userAId   String
+  userBId   String
+  createdAt DateTime @default(now())
+
+  userA User @relation("FriendshipUserA", fields: [userAId], references: [id], onDelete: Cascade)
+  userB User @relation("FriendshipUserB", fields: [userBId], references: [id], onDelete: Cascade)
+
+  @@unique([userAId, userBId])
+  @@index([userAId])
+  @@index([userBId])
+}
+
+// ==================== BLOCK ====================
+// blocker_id blocked blocked_id. A blocked user cannot find, request, or message.
+model Block {
+  id        String   @id @default(cuid())
+  blockerId String
+  blockedId String
+  createdAt DateTime @default(now())
+
+  blocker User @relation("Blocker", fields: [blockerId], references: [id], onDelete: Cascade)
+  blocked User @relation("Blocked", fields: [blockedId], references: [id], onDelete: Cascade)
+
+  @@unique([blockerId, blockedId])
+  @@index([blockerId])
+  @@index([blockedId])
+}
+
+// ==================== USER BLOCK ====================
 
 // ==================== USER TROPHY ====================
 // Records that a user has unlocked a given trophy. The catalog of possible
@@ -138,6 +225,12 @@ model Room {
   createdAt        DateTime  @default(now())
   updatedAt        DateTime  @updatedAt
 
+  // Room lifecycle status: active | frozen | ended | deleted
+  status           String   @default("active") // active, frozen, ended, deleted
+  freezePeriodDays Int      @default(0)      // Days of grace before auto-freeze on inactivity
+  freezeUntil      DateTime? // Room auto-unfreezes at this time
+  autoRollover     Boolean   @default(false) // Auto-renew room after endDate
+
   // Relations
   owner           User            @relation("RoomOwner", fields: [ownerId], references: [id], onDelete: Cascade)
   members         RoomMember[]
@@ -150,12 +243,29 @@ model Room {
   userRoomProgress UserRoomProgress[]
   mvpHistory      RoomMVP[]
   taskNodes       RoomTaskNode[]
+  retentionChanges RoomRetentionChange[]
+  invites         FriendInvite[] @relation("FriendInviteRoom")
 
   @@index([joinCode])
   @@index([ownerId])
   @@index([isActive])
   @@index([isPrivate, isActive])
   @@index([ownerId, isActive])
+}
+
+model RoomRetentionChange {
+  id          String   @id @default(cuid())
+  roomId      String
+  changedById String
+  previousDays Int
+  newDays     Int
+  changedAt   DateTime @default(now())
+
+  room      Room @relation(fields: [roomId], references: [id], onDelete: Cascade)
+  changedBy User @relation(fields: [changedById], references: [id], onDelete: Cascade)
+
+  @@index([roomId, changedAt])
+  @@index([changedById, changedAt])
 }
 
 // ==================== ROOM MEMBER (Junction Table) ====================
@@ -178,6 +288,7 @@ model RoomMember {
 
 model RoomInvitation {
   id         String   @id @default(cuid())
+  code       String   @unique // Shareable invite link code
   roomId     String
   inviterId  String
   inviteeId  String
@@ -190,6 +301,7 @@ model RoomInvitation {
   invitee    User     @relation("RoomInvitationRecipient", fields: [inviteeId], references: [id], onDelete: Cascade)
 
   @@unique([roomId, inviteeId])
+  @@index([code])
   @@index([inviteeId, status])
   @@index([roomId, status])
 }
@@ -206,6 +318,9 @@ model RoomTask {
   points      Int      @default(10)
   isActive    Boolean  @default(true)
   hasThread   Boolean  @default(false) // Owner opt-in: social thread (nodes) enabled
+  groupReminderTime String? // HH:mm in the organiser's selected timezone
+  groupReminderTimezone String?
+  lastGroupReminderAt DateTime?
   status      String   @default("upcoming") // upcoming, running, completed, rejected
   createdAt   DateTime @default(now())
 
@@ -263,21 +378,31 @@ model ChatMessage {
   id          String   @id @default(cuid())
   roomId      String
   userId      String?
+  clientMessageId String?
   content     String
   type        String   @default("user") // user, system
+  kind        String   @default("text")
+  payload     Json?
   deletedFor  String?  // Comma-separated user IDs that hid this message locally
 replyToId      String?  // ID of message being replied to
   replyToText    String?  // Cached text of replied message (for display even if original deleted)
   replyToMediaType String? // image | file â€” lets a reply to a photo show "Photo"
   replyToMediaName String? // Original file name for replies to a document
+  replyToSenderId String?
+  replyToSenderName String?
+  replyToKind String?
+  replyToThumb String?
   reactions   Json?
   mediaUrl    String?  // Cloudinary URL of an attached photo or document
   mediaType   String?  // image | file
   mediaName   String?  // Original file name, shown on document chips
   mediaSize   Int?     // Size in bytes, shown on document chips
-  forwarded   Boolean  @default(false) // Someone else's message passed on; shows a "Forwarded" label
-  forwardCount Int     @default(0)     // Bumped per forward, so "Forwarded many times" is possible later
+  forwarded   Boolean  @default(false) // Copied through forwarding; shows a "Forwarded" label
+  forwardCount Int     @default(0)     // Forwarding-chain depth for "Forwarded many times"
+  habitShare   Json?    // Shared streak habit card: {n: task name, s: streak, days: [7] bits}
+  linkPreview  Json?    // Open Graph preview for shared links: {url, title, description, image}
   createdAt   DateTime @default(now())
+  expiresAt   DateTime?
 
   room      Room     @relation(fields: [roomId], references: [id], onDelete: Cascade)
   user      User?    @relation(fields: [userId], references: [id], onDelete: SetNull)
@@ -287,6 +412,8 @@ replyToId      String?  // ID of message being replied to
 
   @@index([roomId])
   @@index([createdAt])
+  @@unique([roomId, userId, clientMessageId])
+  @@index([roomId, expiresAt])
 }
 
 // Per-user read receipts. A row means that member has seen the message; a
@@ -359,8 +486,10 @@ model Friend {
   id         String   @id @default(cuid())
   fromUserId String
   toUserId   String
-  status     String   @default("pending") // pending, accepted, rejected
+  status     String   @default("pending") // pending, accepted, ignored
+  ignoredUntil DateTime? // 7-day cooldown after ignore (Plan 1 §8)
   message    String?   // Initial message sent with friend request
+  firstMessageSentAt DateTime?
   createdAt  DateTime @default(now())
   updatedAt  DateTime @updatedAt
 
@@ -370,6 +499,37 @@ model Friend {
   @@unique([fromUserId, toUserId])
   @@index([fromUserId])
   @@index([toUserId])
+  @@index([status])
+  @@index([ignoredUntil])
+  // Source of the connection: search | room | invite | message
+  source String @default("search")
+}
+
+// ==================== FRIEND INVITE LINK ====================
+// WhatsApp-style invite links: a user can generate a shareable link that,
+// when opened, pre-fills the inviter as the friend request sender. Supports
+// optional room scoping so privacy-enabled rooms can still be joined via link.
+model FriendInvite {
+  id        String   @id @default(cuid())
+  code      String   @unique // Short, shareable code (e.g. "aB3xK9")
+  inviterId String
+  inviteeId String
+  roomId    String?  // Optional: if set, the invite is scoped to joining this room
+  expiresAt DateTime?
+  maxUses   Int?     // Optional usage cap
+  uses      Int      @default(0)
+  status    String   @default("active") // active, revoked, expired
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  inviter  User @relation("FriendInviteInviter", fields: [inviterId], references: [id], onDelete: Cascade)
+  invitee  User @relation("FriendInviteInvitee", fields: [inviteeId], references: [id], onDelete: Cascade)
+  room     Room? @relation("FriendInviteRoom", fields: [roomId], references: [id], onDelete: SetNull)
+
+  @@index([code])
+  @@index([inviterId])
+  @@index([inviteeId])
+  @@index([roomId])
   @@index([status])
 }
 
@@ -437,29 +597,126 @@ model DirectMessage {
   id           String   @id @default(cuid())
   fromUserId   String
   toUserId     String
+  clientMessageId String?
+  type         String   @default("user")
+  kind         String   @default("text")
+  payload      Json?
+  status       String   @default("sent") // sending | sent | delivered | seen
   content      String
-  read         Boolean  @default(false)
+  read         Boolean  @default(false) // kept for backward compat; status is source of truth
   deletedFor   String?  // SQLite: stored as comma-separated userIds
   deliveredAt  DateTime? // Recipient device received it; `read` means they opened it
   replyToId    String?  // ID of message being replied to
   replyToText  String?  // Cached text of replied message (for display even if original deleted)
   replyToMediaType String? // image | file â€” lets a reply to a photo show "Photo"
   replyToMediaName String? // Original file name for replies to a document
+  replyToSenderId String?
+  replyToSenderName String?
+  replyToKind String?
+  replyToThumb String?
   reactions    Json?
   mediaUrl     String?  // Cloudinary URL of an attached photo or document
   mediaType    String?  // image | file
   mediaName    String?  // Original file name, shown on document chips
   mediaSize    Int?     // Size in bytes, shown on document chips
-  forwarded    Boolean  @default(false) // Someone else's message passed on; shows a "Forwarded" label
-  forwardCount Int      @default(0)     // Bumped per forward, so "Forwarded many times" is possible later
+  forwarded    Boolean  @default(false) // Copied through forwarding; shows a "Forwarded" label
+  forwardCount Int      @default(0)     // Forwarding-chain depth for "Forwarded many times"
+  linkPreview  Json?    // Open Graph preview for shared links: {url, title, description, image}
+  habitShare   Json?    // Shared streak habit card: {n: task name, s: streak, days: [7] bits}
+  scheduledFor DateTime?
   createdAt    DateTime @default(now())
 
   fromUser   User     @relation("DirectMessageFrom", fields: [fromUserId], references: [id], onDelete: Cascade)
   toUser     User     @relation("DirectMessageTo", fields: [toUserId], references: [id], onDelete: Cascade)
+  sourceTags DirectChatTag[]
 
   @@index([fromUserId])
   @@index([toUserId])
   @@index([createdAt])
+  @@unique([fromUserId, clientMessageId])
+  @@index([status, scheduledFor])
+}
+
+model DirectChatTag {
+  id              String   @id @default(cuid())
+  userAId         String
+  userBId         String
+  label           String
+  type            String
+  dueAt           DateTime?
+  pinnedById      String
+  pinnedByName    String
+  sourceMessageId String?
+  createdAt       DateTime @default(now())
+
+  userA         User           @relation("DirectChatTagUserA", fields: [userAId], references: [id], onDelete: Cascade)
+  userB         User           @relation("DirectChatTagUserB", fields: [userBId], references: [id], onDelete: Cascade)
+  pinnedBy      User           @relation("DirectChatTagPinner", fields: [pinnedById], references: [id], onDelete: Cascade)
+  sourceMessage DirectMessage? @relation(fields: [sourceMessageId], references: [id], onDelete: SetNull)
+
+  @@index([userAId, userBId, createdAt])
+  @@index([sourceMessageId])
+}
+
+// ==================== MEDIA FILE ====================
+// Tracks message references and recipient download receipts for Cloudinary
+// attachments. Assets are retained for seven days after every recipient has
+// downloaded them, with a bounded 30-day fallback for absent recipients.
+model MediaFile {
+  id        String   @id @default(cuid())
+  url       String   @unique   // Cloudinary secure_url
+  publicId  String   @unique   // Cloudinary public_id (for delete calls)
+  resourceType String @default("image")
+  mimeType  String?
+  bytes     Int?     // size in bytes
+  refCount  Int      @default(0) // number of messages referencing this asset
+  uploadedById String?
+  deleteAfter DateTime?
+  fallbackDeleteAt DateTime?
+  deletedAt DateTime?
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  uploadedBy    User?   @relation("MediaFileUploader", fields: [uploadedById], references: [id], onDelete: SetNull)
+  receipts      MediaDeliveryReceipt[]
+
+  @@index([publicId])
+  @@index([uploadedById])
+  @@index([deleteAfter])
+  @@index([fallbackDeleteAt])
+}
+
+model MediaDeliveryReceipt {
+  id          String   @id @default(cuid())
+  mediaFileId String
+  messageId   String
+  messageType String   // direct | room
+  userId      String
+  downloadedAt DateTime?
+  createdAt   DateTime @default(now())
+
+  mediaFile MediaFile @relation(fields: [mediaFileId], references: [id], onDelete: Cascade)
+
+  @@unique([mediaFileId, messageId, userId])
+  @@index([messageId, userId])
+  @@index([mediaFileId, downloadedAt])
+}
+
+// ==================== MEDIA DELETE QUEUE ====================
+// Assets queued for idempotent deletion after the attachment retention window.
+// Processed by the media retention worker with bounded retries.
+model MediaDeleteQueue {
+  id        String   @id @default(cuid())
+  publicId  String   @unique
+  url       String?
+  reason    String   @default("retention_expired") // retention_expired | manual
+  attempts  Int      @default(0)
+  maxAttempts Int   @default(5)
+  nextAttemptAt DateTime @default(now())
+  createdAt DateTime @default(now())
+
+  @@index([nextAttemptAt])
+  @@index([attempts])
 }
 
 // ==================== PERSONAL TASK ====================
@@ -472,6 +729,7 @@ model PersonalTask {
   taskType    String    @default("daily") // daily, weekly, one-time
   daysOfWeek  String?   // comma-separated weekday indexes for custom schedules
   allDay      Boolean   @default(false)
+  reminderOffsetMinutes Int? // null means the user opted out; 0 means at task time
   priority    String    @default("medium") // low, medium, high
   bucket      String?   // optional grouping label
   isCompleted Boolean   @default(false)
@@ -599,6 +857,7 @@ model RoomTaskNode {
   replyToUsername String?  // Cached username of replied node author
   createdAt   DateTime @default(now())
   updatedAt   DateTime @updatedAt
+  expiresAt   DateTime?
 
   room        Room      @relation(fields: [roomId], references: [id], onDelete: Cascade)
   task        RoomTask? @relation(fields: [taskId], references: [id], onDelete: SetNull)
@@ -607,6 +866,7 @@ model RoomTaskNode {
   @@index([roomId])
   @@index([taskId])
   @@index([updatedAt])
+  @@index([roomId, expiresAt])
 }
 
 // ==================== FOCUS SESSION ====================

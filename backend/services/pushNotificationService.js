@@ -2,6 +2,7 @@ const webpush = require('web-push');
 const { prisma } = require('../config/database');
 const logger = require('../utils/logger');
 const NotificationService = require('./notificationService');
+const { createNotificationImage } = require('./notificationImageService');
 
 // Configure web-push with VAPID keys (only if they exist)
 const vapidPublicKey = process.env.VAPID_PUBLIC_KEY;
@@ -16,7 +17,7 @@ if (webPushEnabled) {
   );
   console.log('✅ Push notifications enabled');
 } else {
-  console.log('⚠️  Push notifications disabled (VAPID keys not configured)');
+  console.log('⚠️  Web push disabled (VAPID keys not configured); Expo native push remains available');
 }
 
 class PushNotificationService {
@@ -78,21 +79,52 @@ class PushNotificationService {
       const results = await Promise.all(subscriptions.map(async ({ id, value }) => {
         try {
           if (value.endpoint?.startsWith('ExponentPushToken[') || value.endpoint?.startsWith('ExpoPushToken[')) {
+            // Expo uses a number for an app badge, while web push payloads use
+            // `badge` as an image URL. Resolve the user's actual unread total
+            // on the server so launchers that support badges stay in sync.
+            const counts = await NotificationService.getUnreadSummary(userId);
+            const image = payload.image;
+            const expoPayload = Object.fromEntries(Object.entries({
+              title: payload.title,
+              body: payload.body,
+              subtitle: payload.subtitle,
+              data: payload.data,
+              categoryId: payload.categoryId,
+              ttl: payload.ttl,
+              expiration: payload.expiration,
+              mutableContent: payload.mutableContent,
+              _contentAvailable: payload._contentAvailable,
+            }).filter(([, value]) => value !== undefined));
+            const type = this.getNotificationType(payload);
+            const channelId = payload.channelId || (
+              type === 'direct_message' || type === 'room_chat_message'
+                ? 'krios-messages'
+                : type === 'task_reminder' || type === 'streak_risk'
+                  ? 'task-reminders'
+                  : 'krios-activity'
+            );
             const expoResponse = await fetch('https://exp.host/--/api/v2/push/send', {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
               body: JSON.stringify({
                 to: value.endpoint,
                 sound: 'default',
-                channelId: 'krios-default',
-                ...payload,
+                priority: 'high',
+                channelId,
+                badge: Math.max(0, counts.total || 0),
+                ...(image ? { richContent: { image } } : {}),
+                ...expoPayload,
               }),
             });
             if (!expoResponse.ok) throw new Error(`Expo push returned ${expoResponse.status}`);
             const responseBody = await expoResponse.json();
             const ticket = Array.isArray(responseBody?.data) ? responseBody.data[0] : responseBody?.data;
             if (ticket?.status !== 'ok') {
-              const error = new Error(ticket?.message || 'Expo rejected the push notification');
+              const providerCode = ticket?.details?.error;
+              const error = new Error([
+                ticket?.message || 'Expo rejected the push notification',
+                providerCode ? `(${providerCode})` : null,
+              ].filter(Boolean).join(' '));
               if (ticket?.details?.error === 'DeviceNotRegistered') {
                 error.deviceNotRegistered = true;
               }
@@ -110,15 +142,15 @@ class PushNotificationService {
             try {
               await prisma.pushDevice.delete({ where: { id } });
             } catch (cleanupError) {
-              logger.warn(`Failed to remove inactive push device ${id}:`, cleanupError.message);
+              logger.warn('Failed to remove inactive push device');
             }
           }
-          logger.warn(`Push delivery failed for user ${userId}:`, error.message);
+          logger.warn(`Push delivery failed: ${error?.message || 'unknown error'}`);
           return false;
         }
       }));
       const delivered = results.filter(Boolean).length;
-      logger.info(`Push notification delivered to ${userId} on ${delivered}/${results.length} devices`);
+      logger.info(`Push notification accepted by ${delivered}/${results.length} devices`);
       return delivered > 0 ? { success: true } : { success: false, reason: 'Delivery failed' };
     } catch (error) {
       // If subscription is invalid, clear it
@@ -127,7 +159,7 @@ class PushNotificationService {
           await prisma.user.update({ where: { id: userId }, data: { pushSubscription: null } });
         } catch (_) {}
       }
-      logger.error('Error in sendToUser:', error);
+      logger.error('Error sending push notification');
       return { success: false, error: error.message };
     }
   }
@@ -187,7 +219,7 @@ class PushNotificationService {
   }
 
   // Notify new chat message
-  static async notifyNewChat(roomMembers, senderUsername, messagePreview, roomName, roomId, messageId, senderId) {
+  static async notifyNewChat(roomMembers, senderUsername, messagePreview, roomName, roomId, messageId, senderId, mediaUrl, mediaType) {
     const payload = {
       title: `${senderUsername} in ${roomName}`,
       body: messagePreview,
@@ -195,12 +227,15 @@ class PushNotificationService {
       badge: '/badge-72x72.png',
       tag: `chat-${roomId}`,
       renotify: true,
+      categoryId: 'message',
+      image: mediaType === 'image' && /^https?:\/\//i.test(mediaUrl || '') ? mediaUrl : undefined,
       data: {
         type: 'room_chat_message',
         roomId,
         roomName,
         messageId,
         senderId,
+        mediaType,
         url: `/rooms/${roomId}`
       }
     };
@@ -356,20 +391,95 @@ class PushNotificationService {
     });
   }
 
+  static async createRichImage(data) {
+    try {
+      return await createNotificationImage(data);
+    } catch (error) {
+      logger.warn(`Rich notification image failed: ${error?.message || 'unknown error'}`);
+      return undefined;
+    }
+  }
+
+  static async notifyStreakMilestone(recipientId, username, streak) {
+    const image = await this.createRichImage({
+      type: 'milestone',
+      name: username,
+      streak,
+    });
+    return this.sendToUser(recipientId, {
+      title: `${streak} days, still shining`,
+      body: 'Your consistency just lit another constellation.',
+      tag: `streak-milestone-${streak}`,
+      image,
+      data: {
+        type: 'streak_milestone',
+        streak,
+        url: '/tasks',
+      },
+    });
+  }
+
+  static async notifyStreakRisk(recipientId, username, streak, hoursLeft = 3) {
+    const image = await this.createRichImage({
+      type: 'streak-risk',
+      name: username,
+      streak,
+    });
+    return this.sendToUser(recipientId, {
+      title: 'The stars are about to go dark',
+      body: `${hoursLeft} hours left. One task keeps your ${streak}-day streak alive.`,
+      tag: `streak-risk-${recipientId}`,
+      image,
+      data: {
+        type: 'streak_risk',
+        streak,
+        url: '/tasks',
+      },
+    });
+  }
+
+  static async notifyWeeklyRecap(recipientId, username, completed, total, weekKey) {
+    const image = await this.createRichImage({
+      type: 'recap',
+      name: username,
+      completed,
+      total,
+    });
+    return this.sendToUser(recipientId, {
+      title: 'Your week, mapped in the stars',
+      body: `${completed} of ${total} planned tasks complete.`,
+      tag: `weekly-recap-${weekKey}`,
+      image,
+      data: {
+        type: 'weekly_recap',
+        completed,
+        total,
+        weekKey,
+        url: '/activity',
+      },
+    });
+  }
+
   // Notify new direct message
-  static async notifyDirectMessage(recipientId, senderUsername, messagePreview, senderId, messageId) {
+  static async notifyDirectMessage(recipientId, senderUsername, messagePreview, senderId, messageId, mediaUrl, mediaType) {
     const payload = {
       title: `Message from ${senderUsername}`,
       body: messagePreview.length > 100 ? messagePreview.substring(0, 100) + '...' : messagePreview,
       icon: '/icon-192x192.png',
       badge: '/badge-72x72.png',
-      tag: `dm-${senderUsername}`,
+      tag: `dm-${senderId}`,
       renotify: true,
+      categoryId: 'message',
+      image: mediaType === 'image' && /^https?:\/\//i.test(mediaUrl || '') ? mediaUrl : undefined,
       data: {
         type: 'direct_message',
+        notificationType: 'new_message',
         senderId,
         friendId: senderId,
+        conversationId: senderId,
+        chat_id: senderId,
         messageId,
+        mediaType,
         url: senderId ? `/messages/${senderId}` : '/messages'
       }
     };
@@ -378,17 +488,19 @@ class PushNotificationService {
   }
 
   // Notify friend request received
-  static async notifyFriendRequest(recipientId, senderUsername, senderId) {
+  static async notifyFriendRequest(recipientId, senderUsername, senderId, requestId) {
     const payload = {
       title: 'New Friend Request',
       body: `${senderUsername} sent you a friend request`,
       icon: '/icon-192x192.png',
       badge: '/badge-72x72.png',
       tag: 'friend-request',
+      categoryId: 'friend_request',
       data: {
         type: 'friend_request',
         friendId: senderId,
         senderId,
+        requestId,
         url: '/friends'
       }
     };

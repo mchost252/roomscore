@@ -5,6 +5,13 @@ const { getTrophiesForUser, evaluateAndUnlock } = require('../services/trophySer
 const { groupByCategory, CATEGORIES, RARITY } = require('../catalog/trophies');
 const logger = require('../utils/logger');
 
+// Trophy entries in the catalog only carry `category`; the client expects the
+// category's `parentIcon` on every trophy so it can render a fallback icon.
+const withParentIcon = (trophies) => trophies.map((trophy) => ({
+  ...trophy,
+  parentIcon: CATEGORIES[trophy.category]?.parentIcon ?? 'PLACEHOLDER_TROPHY',
+}));
+
 /**
  * @route   GET /api/trophies
  * @desc    Fetch the full trophy catalog + the current user's progress.
@@ -14,7 +21,7 @@ const logger = require('../utils/logger');
  */
 router.get('/', protect, async (req, res, next) => {
   try {
-    const trophies = await getTrophiesForUser(req.user.id);
+    const trophies = withParentIcon(await getTrophiesForUser(req.user.id));
     const grouped = groupByCategory(trophies);
 
     const summary = {
@@ -48,7 +55,7 @@ router.get('/', protect, async (req, res, next) => {
  */
 router.get('/unlocked', protect, async (req, res, next) => {
   try {
-    const trophies = await getTrophiesForUser(req.user.id);
+    const trophies = withParentIcon(await getTrophiesForUser(req.user.id));
     const unlocked = trophies
       .filter((t) => t.unlocked)
       .sort((a, b) => new Date(b.unlockedAt) - new Date(a.unlockedAt));

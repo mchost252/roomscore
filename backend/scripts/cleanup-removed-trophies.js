@@ -70,9 +70,9 @@ async function main() {
 
     const where = args.mode === 'user' ? { userId: args.userId } : undefined;
     if (args.mode === 'user') {
-      const user = await prisma.user.findUnique({ where: { id: args.userId }, select: { id: true, email: true } });
-      if (!user) throw new Error(`No user with id ${args.userId}`);
-      logger.info(`[cleanup] scanning trophies for ${user.email} (${user.id})`);
+      const user = await prisma.user.findUnique({ where: { id: args.userId }, select: { id: true } });
+      if (!user) throw new Error('User not found');
+      logger.info('[cleanup] Scanning trophies for one user');
     } else {
       logger.info('[cleanup] scanning all users for orphaned UserTrophy rows');
     }
@@ -101,7 +101,7 @@ async function main() {
     const deleted = await deleteOrphans(orphans);
     logger.info(`[cleanup] deleted ${deleted} orphaned UserTrophy rows.`);
   } catch (err) {
-    logger.error('Cleanup failed:', err);
+    logger.error('Cleanup failed');
     process.exitCode = 1;
   } finally {
     await disconnectDatabase();

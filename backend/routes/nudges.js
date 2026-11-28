@@ -5,6 +5,7 @@ const { prisma } = require('../config/database');
 const logger = require('../utils/logger');
 const NotificationService = require('../services/notificationService');
 const PushNotificationService = require('../services/pushNotificationService');
+const { getRoomRecordTimestamps } = require('../utils/roomRetention');
 
 // Helper to get today's date string (UTC)
 const getTodayString = () => new Date().toISOString().split('T')[0];
@@ -67,7 +68,8 @@ router.post('/:roomId', protect, isRoomMember, async (req, res) => {
       data: {
         roomId,
         content: `✨ Your orbit is waiting – don't forget today's tasks.`,
-        type: 'system'
+        type: 'system',
+        ...getRoomRecordTimestamps(req.room.chatRetentionDays),
       }
     });
     

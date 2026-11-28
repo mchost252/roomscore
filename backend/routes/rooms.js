@@ -1,6 +1,6 @@
 const express = require('express');
 const router = express.Router();
-const { prisma } = require('../config/database');
+const { prisma, isSQLite } = require('../config/database');
 const { nanoid } = require('nanoid');
 const NotificationService = require('../services/notificationService');
 const PushNotificationService = require('../services/pushNotificationService');
@@ -8,6 +8,30 @@ const { protect, isRoomOwner, isRoomAdmin, isRoomMember, getActiveRoomMemberIds 
 const { validate, createRoomSchema, updateRoomSchema, updateRoomDpSchema, updateMemberRoleSchema, joinRoomSchema, sendMessageSchema } = require('../middleware/validation');
 const logger = require('../utils/logger');
 const { evaluateAndUnlock } = require('../services/trophyService');
+const { buildReplySnapshot } = require('../utils/replySnapshot');
+const {
+  getRoomRecordTimestamps,
+  getRoomRecordExpiryWithParent,
+  getRetainedRoomRecordFilter,
+  getLegacyRetentionCutoff,
+  isRoomRecordExpired,
+} = require('../utils/roomRetention');
+const { registerMessageMedia } = require('../services/mediaRetentionService');
+const { parseJsonField, serializeJsonField } = require('../utils/jsonField');
+
+async function createReceiptBatch(delegate, rows, whereForRow) {
+  if (rows.length === 0) return;
+  try {
+    await delegate.createMany({ data: rows });
+  } catch (error) {
+    if (error?.code !== 'P2002') throw error;
+    await Promise.all(rows.map(row => delegate.upsert({
+      where: whereForRow(row),
+      create: row,
+      update: {},
+    })));
+  }
+}
 
 function parseReactions(value) {
   if (Array.isArray(value)) return value;
@@ -20,6 +44,38 @@ function parseReactions(value) {
   }
 }
 
+const roomInviteSelect = {
+  id: true,
+  name: true,
+  description: true,
+  isPrivate: true,
+  requireApproval: true,
+  roomDp: true,
+  coverImage: true,
+  isActive: true,
+  status: true,
+  endDate: true,
+};
+
+async function resolveRoomInviteCode(rawCode) {
+  const code = String(rawCode || '').trim();
+  if (!code) return null;
+  const invitation = await prisma.roomInvitation.findUnique({
+    where: { code },
+    include: {
+      room: { select: roomInviteSelect },
+      inviter: { select: { id: true, username: true, avatar: true } },
+    },
+  });
+  if (invitation) return { kind: 'personal', code, invitation, room: invitation.room };
+
+  const room = await prisma.room.findUnique({
+    where: { joinCode: code.toUpperCase() },
+    select: roomInviteSelect,
+  });
+  return room ? { kind: 'room_link', code: code.toUpperCase(), invitation: null, room } : null;
+}
+
 function hasDeletedFor(deletedFor, userId) {
   return Boolean(deletedFor && deletedFor.split(',').map(id => id.trim()).includes(userId));
 }
@@ -28,6 +84,26 @@ function addDeletedFor(deletedFor, userId) {
   return hasDeletedFor(deletedFor, userId)
     ? deletedFor
     : [deletedFor, userId].filter(Boolean).join(',');
+}
+
+function formatRoomChatMessage(chatMessage, roomId) {
+  return {
+    ...chatMessage,
+    _id: chatMessage.id,
+    roomId,
+    message: chatMessage.content,
+    messageType: chatMessage.type,
+    type: chatMessage.type,
+    userId: chatMessage.user
+      ? { ...chatMessage.user, _id: chatMessage.user.id }
+      : null,
+    replyTo: chatMessage.replyToText
+      ? { _id: chatMessage.replyToId, message: chatMessage.replyToText }
+      : null,
+    payload: parseJsonField(chatMessage.payload),
+    linkPreview: parseJsonField(chatMessage.linkPreview),
+    habitShare: parseJsonField(chatMessage.habitShare),
+  };
 }
 
 function fireTrophyCheck(userId) {
@@ -40,6 +116,15 @@ function fireTrophyCheck(userId) {
 // Helper to generate join code
 const generateJoinCode = () => nanoid(8).toUpperCase();
 const roomPreferenceKey = (roomId) => `room:${roomId}`;
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+// Renewal lengths are intentionally explicit: the client sends one of these
+// keys and the server owns the actual date maths.
+const RENEW_DURATION_DAYS = {
+  '1_week': 7,
+  '2_weeks': 14,
+  '1_month': 30,
+};
 
 // Helper to calculate expiry date
 const calculateExpiryDate = (duration) => {
@@ -61,17 +146,44 @@ const activeRoomWhere = () => ({
 });
 const normalizeRoomTaskType = (type) => type === 'weekly' ? 'daily' : (type || 'daily');
 
-async function getRoomUnreadCounts(roomIds, userId) {
-  if (roomIds.length === 0) return new Map();
+function getActiveRoomMemberCount(room) {
+  const memberIds = new Set(
+    (room.members || [])
+      .filter(member => member.status === 'active')
+      .map(member => String(member.userId)),
+  );
+  if (room.ownerId) memberIds.add(String(room.ownerId));
+  return memberIds.size;
+}
+
+async function getRoomUnreadCounts(rooms, userId) {
+  if (rooms.length === 0) return new Map();
+  const now = new Date();
   const groups = await prisma.chatMessage.groupBy({
     by: ['roomId'],
     where: {
-      roomId: { in: roomIds },
-      userId: { not: userId },
-      reads: { none: { userId } },
-      OR: [
-        { deletedFor: null },
-        { NOT: { deletedFor: { contains: userId } } },
+      AND: [
+        {
+          OR: rooms.map(room => ({
+            roomId: room.id,
+            OR: [
+              { expiresAt: { gt: now } },
+              {
+                expiresAt: null,
+                createdAt: { gte: getLegacyRetentionCutoff(room.chatRetentionDays, now) },
+              },
+            ],
+          })),
+        },
+        { userId: { not: userId } },
+        { type: 'user' },
+        { reads: { none: { userId } } },
+        {
+          OR: [
+            { deletedFor: null },
+            { NOT: { deletedFor: { contains: userId } } },
+          ],
+        },
       ],
     },
     _count: { id: true },
@@ -138,6 +250,7 @@ const formatRoomResponse = (room, viewerId = null) => ({
     _id: m.id,
     userId: m.user ? { ...m.user, _id: m.user.id } : { _id: m.userId }
   })) || [],
+  memberCount: getActiveRoomMemberCount(room),
   tasks: room.tasks?.filter(roomTaskAppearsToday).map(t => {
     const assignments = Array.isArray(t.assignments) ? t.assignments : [];
     const viewerAssignment = viewerId
@@ -163,6 +276,81 @@ const formatRoomEvent = (room, viewerId = null) => {
   }
   return { roomId: room.id, room: formattedRoom };
 };
+
+// @route   GET /api/rooms/public-invite/:code
+// @desc    Public metadata for browser/deep-link previews (no member data)
+// @access  Public
+router.get('/public-invite/:code', async (req, res, next) => {
+  try {
+    const resolved = await resolveRoomInviteCode(req.params.code);
+    if (!resolved) {
+      return res.status(404).json({ success: false, message: 'Room invite link not found' });
+    }
+    if (resolved.kind === 'personal' && resolved.invitation.status !== 'pending') {
+      return res.status(410).json({ success: false, message: 'Room invite link is no longer active' });
+    }
+    res.json({
+      success: true,
+      invite: {
+        kind: resolved.kind,
+        code: resolved.code,
+        room: resolved.room,
+      },
+    });
+  } catch (error) {
+    next(error);
+  }
+});
+
+// @route   GET /api/rooms/invitations/by-code/:code
+// @desc    Validate a personal or multi-use room invite link
+// @access  Private
+router.get('/invitations/by-code/:code', protect, async (req, res, next) => {
+  try {
+    const resolved = await resolveRoomInviteCode(req.params.code);
+    if (!resolved) {
+      return res.status(404).json({ success: false, message: 'Room invite link not found' });
+    }
+
+    if (resolved.kind === 'room_link') {
+      return res.json({
+        success: true,
+        invitation: {
+          id: null,
+          code: resolved.code,
+          kind: 'room_link',
+          room: resolved.room,
+          inviter: null,
+          status: 'pending',
+        },
+      });
+    }
+
+    const { invitation } = resolved;
+    if (invitation.status !== 'pending') {
+      return res.status(410).json({ success: false, message: 'Room invite link is no longer active' });
+    }
+
+    if (invitation.inviteeId !== req.user.id) {
+      return res.status(403).json({ success: false, message: 'This invite is not for you' });
+    }
+
+    res.json({
+      success: true,
+      invitation: {
+        id: invitation.id,
+        code: invitation.code,
+        kind: 'personal',
+        room: invitation.room,
+        inviter: invitation.inviter,
+        status: invitation.status,
+        createdAt: invitation.createdAt,
+      },
+    });
+  } catch (error) {
+    next(error);
+  }
+});
 
 // @route   GET /api/rooms/invitations
 // @desc    Get pending room invitations for the current user
@@ -267,6 +455,7 @@ router.put('/invitations/:invitationId/respond', protect, async (req, res, next)
           userId: req.user.id,
           content: `${req.user.username} joined the room`,
           type: 'system',
+          ...getRoomRecordTimestamps(invitation.room.chatRetentionDays),
         },
         include: { user: { select: { id: true, username: true, avatar: true } } },
       });
@@ -388,7 +577,12 @@ router.get('/', protect, async (req, res, next) => {
         success: true,
         count: rooms.length,
         rooms: rooms.map(room => {
-          const formattedRoom = formatRoomResponse(room, req.user.id);
+          const formattedRoom = formatRoomResponse({
+            ...room,
+            chatMessages: (room.chatMessages || []).filter(message =>
+              !isRoomRecordExpired(message, room.chatRetentionDays),
+            ).slice(0, 1),
+          }, req.user.id);
           delete formattedRoom.joinCode;
           return formattedRoom;
         })
@@ -424,7 +618,12 @@ router.get('/', protect, async (req, res, next) => {
     const rooms = await prisma.room.findMany({
       where: {
         id: { in: allRoomIds },
-        ...activeRoomWhere()
+        // Frozen rooms stay in the list during the grace window so owners can
+        // renew and members can see why the room is read-only.
+        OR: [
+          activeRoomWhere(),
+          { status: 'frozen' },
+        ],
       },
       include: {
         owner: { select: { id: true, username: true } },
@@ -465,12 +664,19 @@ router.get('/', protect, async (req, res, next) => {
         //
         // Relation field is `chatMessages`, not `messages`.
         chatMessages: {
-          where: { deletedFor: null },
+          where: {
+            deletedFor: null,
+            OR: [
+              { expiresAt: { gt: new Date() } },
+              { expiresAt: null, createdAt: { gte: new Date(Date.now() - 5 * 24 * 60 * 60 * 1000) } },
+            ],
+          },
           orderBy: { createdAt: 'desc' },
-          take: 1,
+          take: 50,
           select: {
             content: true,
             createdAt: true,
+            expiresAt: true,
             mediaUrl: true,
             mediaType: true,
             mediaName: true,
@@ -515,7 +721,7 @@ router.get('/', protect, async (req, res, next) => {
           },
           select: { friendId: true, pinned: true, muted: true },
         }),
-      getRoomUnreadCounts(readableRoomIds, req.user.id),
+      getRoomUnreadCounts(rooms.filter(room => readableRoomIds.includes(room.id)), req.user.id),
     ]);
 
     // Add isCompleted status to each task in each room
@@ -548,6 +754,9 @@ router.get('/', protect, async (req, res, next) => {
 
       const formatted = formatRoomResponse({
         ...room,
+        chatMessages: (room.chatMessages || []).filter(message =>
+          !isRoomRecordExpired(message, room.chatRetentionDays),
+        ).slice(0, 1),
         viewerPreference: preferenceByRoomId.get(room.id),
       }, req.user?.id);
       formatted.unreadCount = roomUnreadCounts.get(room.id) || 0;
@@ -687,6 +896,59 @@ router.post('/', protect, validate(createRoomSchema), async (req, res, next) => 
   }
 });
 
+// @route   POST /api/rooms/:id/renew
+// @desc    Extend a room's end date and lift a freeze
+// @access  Private (owner or room admin)
+router.post('/:id/renew', protect, isRoomAdmin, async (req, res, next) => {
+  try {
+    const duration = String(req.body?.duration || '');
+    const days = RENEW_DURATION_DAYS[duration];
+    if (!days) {
+      return res.status(400).json({
+        success: false,
+        message: 'Choose a renewal length: 1_week, 2_weeks or 1_month',
+      });
+    }
+
+    const room = req.room;
+    const now = new Date();
+    const currentEnd = room.endDate ? new Date(room.endDate) : null;
+    // Renewing early keeps the days the room has left; renewing during the
+    // grace window restarts the clock from now.
+    const base = currentEnd && currentEnd > now ? currentEnd : now;
+    const endDate = new Date(base.getTime() + days * DAY_MS);
+
+    const updated = await prisma.room.update({
+      where: { id: room.id },
+      data: {
+        endDate,
+        status: 'active',
+        isActive: true,
+        freezeUntil: null,
+      },
+    });
+
+    const io = req.app.get('io');
+    if (io) {
+      io.to(room.id)
+        .to(`user:${room.ownerId}`)
+        .emit('room:updated', { room: updated, roomId: room.id });
+    }
+
+    logger.info('Room renewed');
+    res.json({
+      success: true,
+      room: formatRoomResponse({
+        ...updated,
+        owner: room.owner,
+        members: room.members,
+      }, req.user.id),
+    });
+  } catch (error) {
+    next(error);
+  }
+});
+
 // @route   GET /api/rooms/:id
 // @desc    Get room details
 // @access  Private (must be member)
@@ -699,14 +961,22 @@ router.get('/unread-count', protect, async (req, res, next) => {
       }),
       prisma.room.findMany({
         where: { ownerId: req.user.id, ...activeRoomWhere() },
-        select: { id: true },
+        select: { id: true, chatRetentionDays: true },
       }),
     ]);
     const roomIds = [...new Set([
       ...memberships.map(member => member.roomId),
       ...ownedRooms.map(room => room.id),
     ])];
-    const counts = await getRoomUnreadCounts(roomIds, req.user.id);
+    const membershipRoomIds = memberships.map(member => member.roomId);
+    const membershipRooms = membershipRoomIds.length
+      ? await prisma.room.findMany({
+        where: { id: { in: membershipRoomIds } },
+        select: { id: true, chatRetentionDays: true },
+      })
+      : [];
+    const rooms = [...new Map([...membershipRooms, ...ownedRooms].map(room => [room.id, room])).values()];
+    const counts = await getRoomUnreadCounts(rooms, req.user.id);
     const unreadCount = [...counts.values()].reduce((total, count) => total + count, 0);
     res.json({ success: true, unreadCount });
   } catch (error) {
@@ -999,7 +1269,8 @@ router.post('/join', protect, validate(joinRoomSchema), async (req, res, next) =
         roomId: room.id,
         userId: req.user.id,
         content: `${req.user.username} joined the room`,
-        type: 'system'
+        type: 'system',
+        ...getRoomRecordTimestamps(room.chatRetentionDays),
       }
     });
 
@@ -1120,7 +1391,8 @@ router.delete('/:id/leave', protect, isRoomMember, async (req, res, next) => {
         roomId: req.room.id,
         userId: req.user.id,
         content: `${req.user.username} left the room`,
-        type: 'system'
+        type: 'system',
+        ...getRoomRecordTimestamps(req.room.chatRetentionDays),
       }
     });
 
@@ -1296,7 +1568,8 @@ router.delete('/:id/members/:userId', protect, isRoomAdmin, async (req, res, nex
           roomId: req.room.id,
           userId: req.user.id,
           content: `${removedUser.username} was removed from the room`,
-          type: 'system'
+          type: 'system',
+          ...getRoomRecordTimestamps(req.room.chatRetentionDays),
         }
       });
 
@@ -1408,7 +1681,8 @@ router.put('/:id/members/:userId/role', protect, isRoomOwner, validate(updateMem
         content: promoted
           ? `${username} is now a room admin`
           : `${username} is no longer a room admin`,
-        type: 'system'
+        type: 'system',
+        ...getRoomRecordTimestamps(req.room.chatRetentionDays),
       }
     });
 
@@ -1549,6 +1823,10 @@ router.get('/:id/invitation-options', protect, isRoomMember, async (req, res, ne
         }),
       membersCanInvite: req.room.membersCanInvite === true,
       requireApproval: req.room.requireApproval === true,
+      inviteLink: {
+        code: req.room.joinCode,
+        url: `${process.env.APP_BASE_URL || 'https://krios.app'}/room-invite/${req.room.joinCode}`,
+      },
     });
   } catch (error) {
     next(error);
@@ -1644,14 +1922,46 @@ router.post('/:id/invitations', protect, isRoomMember, async (req, res, next) =>
       if (existingInvitation?.status === 'pending') {
         return res.status(409).json({ success: false, message: 'An invitation is already pending for this friend' });
       }
+      const code = nanoid(8);
       const invitation = existingInvitation
         ? await prisma.roomInvitation.update({
-          where: { id: existingInvitation.id },
-          data: { inviterId: req.user.id, status: 'pending' },
-        })
+            where: { id: existingInvitation.id },
+            data: { inviterId: req.user.id, status: 'pending', code: existingInvitation.code || code },
+          })
         : await prisma.roomInvitation.create({
-          data: { roomId: req.room.id, inviterId: req.user.id, inviteeId },
+            data: { roomId: req.room.id, inviterId: req.user.id, inviteeId, code },
+          });
+      const baseUrl = process.env.APP_BASE_URL || 'https://krios.app';
+      const roomInviteUrl = `${baseUrl}/room-invite/${invitation.code || code}`;
+
+      // Send the room invite link as a DM message to the invitee (WhatsApp-style)
+      try {
+        const inviter = await prisma.user.findUnique({
+          where: { id: req.user.id },
+          select: { username: true, avatar: true },
         });
+        await prisma.directMessage.create({
+          data: {
+            fromUserId: req.user.id,
+            toUserId: inviteeId,
+            content: `${inviter?.username || 'A friend'} invited you to join "${req.room.name}" on Krios.\n\n${roomInviteUrl}`,
+            linkPreview: {
+              url: roomInviteUrl,
+              title: `${inviter?.username || 'A friend'} invited you to "${req.room.name}"`,
+              description: req.room.isPrivate
+                ? 'This room is private — join via this invite link.'
+                : 'Open room — anyone with the link can join.',
+              image: req.room.roomDp || null,
+            },
+            read: false,
+            forwarded: false,
+          },
+        });
+      } catch (dmErr) {
+        // Never fail the invitation because a DM copy couldn't be stored
+        logger.warn('Failed to store room invite DM copy:', dmErr);
+      }
+
       await NotificationService.createNotification({
         recipientId: inviteeId,
         type: 'room_invite',
@@ -1665,6 +1975,8 @@ router.post('/:id/invitations', protect, isRoomMember, async (req, res, next) =>
           roomName: req.room.name,
           inviterId: req.user.id,
           inviterName: req.user.username,
+          inviteUrl: roomInviteUrl,
+          code: invitation.code || code,
         },
         occurrence: invitation.updatedAt.toISOString(),
       });
@@ -1675,14 +1987,26 @@ router.post('/:id/invitations', protect, isRoomMember, async (req, res, next) =>
           roomName: req.room.name,
           inviterId: req.user.id,
           inviterName: req.user.username,
+          inviteUrl: roomInviteUrl,
+          code: invitation.code || code,
         });
         io.to(`user:${req.user.id}`).emit('room:invitationSent', {
           invitationId: invitation.id,
           roomId: req.room.id,
           inviteeId,
+          inviteUrl: roomInviteUrl,
+          code: invitation.code || code,
         });
       }
-      return res.status(201).json({ success: true, status: 'invited', invitation });
+      return res.status(201).json({
+        success: true,
+        status: 'invited',
+        invitation: {
+          ...invitation,
+          code: invitation.code || code,
+          inviteUrl: roomInviteUrl,
+        },
+      });
     }
 
     const needsApproval = req.room.requireApproval === true;
@@ -1744,6 +2068,7 @@ router.post('/:id/invitations', protect, isRoomMember, async (req, res, next) =>
         userId: inviteeId,
         content: `${invitee.username} joined the room`,
         type: 'system',
+        ...getRoomRecordTimestamps(req.room.chatRetentionDays),
       },
     });
     await NotificationService.createNotification({
@@ -1853,6 +2178,7 @@ router.put('/:id/chat-lock', protect, isRoomAdmin, async (req, res, next) => {
           ? `${req.user.username} locked room chat. Only the owner and admins can send messages.`
           : `${req.user.username} unlocked room chat.`,
         type: 'system',
+        ...getRoomRecordTimestamps(room.chatRetentionDays),
       },
       include: { user: { select: { id: true, username: true, avatar: true } } },
     });
@@ -1945,7 +2271,46 @@ router.get('/:id/leaderboard', protect, isRoomMember, async (req, res, next) => 
 // @access  Private (must be member)
 router.post('/:id/chat', protect, isRoomMember, validate(sendMessageSchema), async (req, res, next) => {
   try {
-    const { message, replyToId, replyToText, mediaUrl, mediaType, mediaName, mediaSize, forwardId } = req.body;
+    const { message, replyToId, mediaUrl, mediaType, mediaName, mediaSize, forwardId, clientMessageId, habitShare, linkPreview, kind = 'text', payload } = req.body;
+    if (!['text', 'task', 'focus', 'thanks'].includes(kind)) {
+      return res.status(400).json({ success: false, message: 'Unsupported message kind' });
+    }
+    if (kind !== 'text' && (!payload || typeof payload !== 'object' || JSON.stringify(payload).length > 5000)) {
+      return res.status(400).json({ success: false, message: 'Invalid card payload' });
+    }
+    if (kind === 'task' && (typeof payload.title !== 'string' || !payload.title.trim() || payload.title.length > 100)) {
+      return res.status(400).json({ success: false, message: 'Task cards require a valid title' });
+    }
+    if (kind === 'focus' && payload.minutes !== 25) {
+      return res.status(400).json({ success: false, message: 'Focus sprints must be 25 minutes' });
+    }
+    if (kind === 'thanks' && (typeof payload.message !== 'string' || !payload.message.trim() || payload.message.length > 140)) {
+      return res.status(400).json({ success: false, message: 'Thanks cards require a message' });
+    }
+    if (clientMessageId) {
+      const existing = await prisma.chatMessage.findUnique({
+        where: {
+          roomId_userId_clientMessageId: {
+            roomId: req.params.id,
+            userId: req.user.id,
+            clientMessageId,
+          },
+        },
+        include: {
+          user: { select: { id: true, username: true, displayName: true, avatar: true } },
+        },
+      });
+      if (existing) {
+        if (isRoomRecordExpired(existing, req.room.chatRetentionDays)) {
+          return res.status(410).json({ success: false, message: 'This room message has expired' });
+        }
+        return res.json({
+          success: true,
+          message: formatRoomChatMessage(existing, req.params.id),
+        });
+      }
+    }
+
     const membership = req.room.members.find(member =>
       member.userId === req.user.id && member.status === 'active',
     );
@@ -1958,16 +2323,19 @@ router.post('/:id/chat', protect, isRoomMember, validate(sendMessageSchema), asy
       });
     }
 
-    // Forwarding: copy the source message's body and media server-side rather than
-    // making the client re-send them. `forwarded` is derived from who owns the
-    // source, so a client can neither forge nor strip the label. Forwarding your
-    // own message leaves it false, because it is still your message.
+    // Forwarding copies content without exposing the original sender/chat identity.
+    // Every forwarded copy is labelled, including content authored by this user.
     let finalContent = message || '';
     let finalMediaUrl = mediaUrl || null;
     let finalMediaType = mediaType || null;
     let finalMediaName = mediaName || null;
     let finalMediaSize = typeof mediaSize === 'number' ? mediaSize : null;
+    let finalKind = kind;
+    let finalPayload = kind === 'text' ? null : payload;
+    let finalHabitShare = habitShare || null;
+    let finalLinkPreview = linkPreview || null;
     let isForwarded = false;
+    let finalForwardCount = 0;
 
     if (forwardId) {
       // A forward takes its body and media from the source, so a simultaneously
@@ -1984,21 +2352,40 @@ router.post('/:id/chat', protect, isRoomMember, validate(sendMessageSchema), asy
       const [roomSource, dmSource] = await Promise.all([
         prisma.chatMessage.findUnique({
           where: { id: forwardId },
-          select: {
-            content: true, mediaUrl: true, mediaType: true,
-            mediaName: true, mediaSize: true, userId: true, roomId: true,
+          include: {
+            room: {
+              select: {
+                ownerId: true,
+                chatRetentionDays: true,
+                members: {
+                  where: { userId: req.user.id, status: 'active' },
+                  select: { id: true },
+                },
+              },
+            },
           },
         }),
         prisma.directMessage.findUnique({
           where: { id: forwardId },
           select: {
             content: true, mediaUrl: true, mediaType: true,
-            mediaName: true, mediaSize: true, fromUserId: true,
+            mediaName: true, mediaSize: true, fromUserId: true, toUserId: true,
+            kind: true, payload: true, linkPreview: true, habitShare: true,
+            forwardCount: true, deletedFor: true, status: true,
           },
         }),
       ]);
 
-      const source = roomSource || dmSource;
+      const roomSourceIsReadable = roomSource
+        && roomSource.room
+        && (roomSource.room.ownerId === req.user.id || roomSource.room.members.length > 0)
+        && !hasDeletedFor(roomSource.deletedFor, req.user.id)
+        && !isRoomRecordExpired(roomSource, roomSource.room.chatRetentionDays);
+      const dmSourceIsReadable = dmSource
+        && (dmSource.fromUserId === req.user.id || dmSource.toUserId === req.user.id)
+        && !hasDeletedFor(dmSource.deletedFor, req.user.id)
+        && !['scheduled', 'failed'].includes(dmSource.status);
+      const source = roomSourceIsReadable ? roomSource : dmSourceIsReadable ? dmSource : null;
       if (!source) {
         return res.status(404).json({ success: false, message: 'Message to forward was not found.' });
       }
@@ -2007,75 +2394,136 @@ router.post('/:id/chat', protect, isRoomMember, validate(sendMessageSchema), asy
       finalMediaType = source.mediaType;
       finalMediaName = source.mediaName;
       finalMediaSize = source.mediaSize;
-      // Owner differs per model: a room message has userId, a DM has fromUserId.
-      // Without this split, a DM-sourced forward labelled itself incorrectly.
-      const sourceOwnerId = roomSource ? roomSource.userId : dmSource.fromUserId;
-      isForwarded = sourceOwnerId !== req.user.id;
-
-      // Track how often a message has travelled. Nothing reads this yet; it exists
-      // so a "Forwarded many times" label can be added later without a migration.
-      // Bumped on whichever model the source actually came from.
-      const counter = roomSource ? prisma.chatMessage : prisma.directMessage;
-      await counter.update({
-        where: { id: forwardId },
-        data: { forwardCount: { increment: 1 } },
-      }).catch(() => { /* counting is best-effort and must never fail a forward */ });
+      finalKind = roomSourceIsReadable ? roomSource.kind || 'text' : dmSource.kind || 'text';
+      finalPayload = parseJsonField(source.payload);
+      finalHabitShare = parseJsonField(source.habitShare);
+      finalLinkPreview = parseJsonField(source.linkPreview);
+      isForwarded = true;
+      finalForwardCount = Math.max(0, source.forwardCount || 0) + 1;
     }
 
-    // If replyToId provided but no replyToText, try to fetch original message text
-    let finalReplyToText = replyToText || null;
-    // Resolve the quoted message ourselves so a reply to media carries a usable
-    // label — an attachment has no text, and the quoted preview rendered blank.
-    let replyToMediaType = null;
-    let replyToMediaName = null;
+    let replyToRecord = null;
+    let replySnapshot = null;
     if (replyToId) {
       const originalMsg = await prisma.chatMessage.findFirst({
-        where: { id: replyToId, roomId: req.params.id },
-        select: { content: true, mediaType: true, mediaName: true }
+        where: {
+          id: replyToId,
+          ...getRetainedRoomRecordFilter(req.params.id, req.room.chatRetentionDays),
+        },
+        select: {
+          content: true,
+          mediaUrl: true,
+          mediaType: true,
+          mediaName: true,
+          habitShare: true,
+          kind: true,
+          payload: true,
+          userId: true,
+          user: { select: { username: true } },
+          createdAt: true,
+          expiresAt: true,
+        }
       });
-      if (!finalReplyToText && originalMsg?.content) {
-        finalReplyToText = originalMsg.content.substring(0, 100) || null;
+      if (!originalMsg || isRoomRecordExpired(originalMsg, req.room.chatRetentionDays)) {
+        return res.status(404).json({ success: false, message: 'The message being replied to is unavailable' });
       }
-      replyToMediaType = originalMsg?.mediaType || null;
-      replyToMediaName = originalMsg?.mediaName || null;
+      replyToRecord = originalMsg;
+      replySnapshot = buildReplySnapshot(originalMsg, {
+        id: originalMsg.userId,
+        name: originalMsg.user?.username,
+      });
     }
 
-    const chatMessage = await prisma.chatMessage.create({
-      data: {
-        roomId: req.params.id,
-        userId: req.user.id,
-        content: finalContent,
-        type: 'user',
-        forwarded: isForwarded,
-        replyToId: replyToId || null,
-        replyToText: finalReplyToText,
-        replyToMediaType: replyToMediaType,
-        replyToMediaName: replyToMediaName,
-        mediaUrl: finalMediaUrl,
-        mediaType: finalMediaType,
-        mediaName: finalMediaName,
-        mediaSize: finalMediaSize
-      },
-      include: {
-        user: { select: { id: true, username: true, avatar: true } }
+    let chatMessage;
+    try {
+      const recordTimestamps = getRoomRecordTimestamps(req.room.chatRetentionDays);
+      recordTimestamps.expiresAt = getRoomRecordExpiryWithParent(
+        req.room.chatRetentionDays,
+        recordTimestamps.createdAt,
+        replyToRecord,
+      );
+      const createRoomMessage = database => database.chatMessage.create({
+        data: {
+          roomId: req.params.id,
+          userId: req.user.id,
+          clientMessageId: clientMessageId || null,
+          content: finalContent,
+          type: 'user',
+          kind: finalKind,
+          payload: serializeJsonField(finalPayload, isSQLite),
+          forwarded: isForwarded,
+          forwardCount: finalForwardCount,
+          replyToId: replyToId || null,
+          replyToText: replySnapshot?.text || null,
+          replyToMediaType: replySnapshot?.mediaType || null,
+          replyToMediaName: replySnapshot?.mediaName || null,
+          replyToSenderId: replySnapshot?.senderId || null,
+          replyToSenderName: replySnapshot?.senderName || null,
+          replyToKind: replySnapshot?.kind || null,
+          replyToThumb: replySnapshot?.thumb || null,
+          mediaUrl: finalMediaUrl,
+          mediaType: finalMediaType,
+          mediaName: finalMediaName,
+          mediaSize: finalMediaSize,
+          habitShare: serializeJsonField(finalHabitShare, isSQLite),
+          linkPreview: serializeJsonField(finalLinkPreview, isSQLite),
+          ...recordTimestamps,
+        },
+        include: {
+          user: { select: { id: true, username: true, displayName: true, avatar: true } }
+        }
+      });
+      if (finalMediaUrl) {
+        chatMessage = await prisma.$transaction(async transaction => {
+          const created = await createRoomMessage(transaction);
+          await registerMessageMedia(transaction, {
+            messageId: created.id,
+            messageType: 'room',
+            mediaUrl: finalMediaUrl,
+            mediaType: finalMediaType,
+            mediaSize: finalMediaSize,
+            uploadedById: req.user.id,
+            recipientIds: getActiveRoomMemberIds(req.room, req.user.id),
+          });
+          return created;
+        });
+      } else {
+        chatMessage = await createRoomMessage(prisma);
       }
-    });
+    } catch (error) {
+      if (clientMessageId && error?.code === 'P2002') {
+        const existing = await prisma.chatMessage.findUnique({
+          where: {
+            roomId_userId_clientMessageId: {
+              roomId: req.params.id,
+              userId: req.user.id,
+              clientMessageId,
+            },
+          },
+          include: { user: { select: { id: true, username: true, displayName: true, avatar: true } } },
+        });
+        if (existing) {
+          if (isRoomRecordExpired(existing, req.room.chatRetentionDays)) {
+            return res.status(410).json({ success: false, message: 'This room message has expired' });
+          }
+          return res.json({
+            success: true,
+            message: formatRoomChatMessage(existing, req.params.id),
+          });
+        }
+      }
+      throw error;
+    }
 
-    // Format for frontend compatibility
-    const formattedMessage = {
-      ...chatMessage,
-      _id: chatMessage.id,
-      roomId: req.params.id,
-      message: chatMessage.content,
-      messageType: chatMessage.type,
-      type: chatMessage.type,
-      userId: chatMessage.user ? { ...chatMessage.user, _id: chatMessage.user.id } : null,
-      replyTo: chatMessage.replyToText ? { _id: chatMessage.replyToId, message: chatMessage.replyToText } : null
-    };
+    const formattedMessage = formatRoomChatMessage(chatMessage, req.params.id);
 
     // Emit socket event IMMEDIATELY (don't wait for notifications)
     const io = req.app.get('io');
-    io.to(req.params.id).emit('chat:message', { message: formattedMessage });
+    const roomMembers = getActiveRoomMemberIds(req.room, null);
+    if (io) {
+      const channels = [req.params.id, ...roomMembers.map(memberId => `user:${memberId}`)];
+      io.to(channels).emit('chat:message', { message: formattedMessage });
+    }
 
     // Send HTTP response IMMEDIATELY (don't wait for notifications)
     res.status(201).json({
@@ -2086,28 +2534,44 @@ router.post('/:id/chat', protect, isRoomMember, validate(sendMessageSchema), asy
     // --- Everything below is non-blocking (fire-and-forget) ---
     // Get room members (exclude sender); muted room-chat preferences suppress
     // both the in-app notification and the push, but do not affect live chat.
-    const roomMembers = getActiveRoomMemberIds(req.room, req.user.id);
+    const recipients = roomMembers.filter(memberId => memberId !== req.user.id);
 
     // Truncate message for notification preview
     // An attachment-only message has no text to preview, so describe the
     // attachment instead of pushing a blank notification.
-    const text = typeof message === 'string' ? message : '';
-    const attachmentLabel = mediaType === 'image' ? 'Sent a photo' : 'Sent a document';
+    const text = typeof finalContent === 'string' ? finalContent : '';
+    const attachmentLabel = finalMediaType === 'image'
+      ? 'Sent a photo'
+      : finalMediaType === 'audio'
+        ? 'Sent a voice note'
+        : finalMediaType === 'video'
+          ? 'Sent a video'
+          : 'Sent a document';
+    const cardLabel = finalKind === 'task'
+      ? `Shared task: ${finalPayload?.title || 'Task'}`
+      : finalKind === 'focus'
+        ? 'Invited the room to a focus sprint'
+        : finalKind === 'thanks'
+          ? 'Sent thanks'
+          : '';
     const messagePreview = text.length > 50
       ? text.substring(0, 50) + '...'
-      : (text || (mediaUrl ? attachmentLabel : ''));
+      : (text || cardLabel || (finalMediaUrl ? attachmentLabel : ''));
 
     const deliverRoomNotifications = async () => {
       const mutedPreferences = await prisma.conversationPreference.findMany({
         where: {
-          userId: { in: roomMembers },
+          userId: { in: recipients },
           friendId: roomPreferenceKey(req.params.id),
           muted: true,
         },
         select: { userId: true },
       });
       const mutedMemberIds = new Set(mutedPreferences.map(preference => preference.userId));
-      const unmutedMembers = roomMembers.filter(memberId => !mutedMemberIds.has(memberId));
+      const unmutedMembers = recipients.filter(memberId => !mutedMemberIds.has(memberId));
+      const offlineMembers = io?.isUserOnline
+        ? unmutedMembers.filter(memberId => !io.isUserOnline(memberId))
+        : unmutedMembers;
 
       await Promise.allSettled(
         unmutedMembers.map(memberId =>
@@ -2129,15 +2593,17 @@ router.post('/:id/chat', protect, isRoomMember, validate(sendMessageSchema), asy
         )
       );
 
-      if (unmutedMembers.length > 0) {
+      if (offlineMembers.length > 0) {
         await PushNotificationService.notifyNewChat(
-          unmutedMembers,
+          offlineMembers,
           req.user.username,
           messagePreview,
           req.room.name,
           req.params.id,
           chatMessage.id,
-          req.user.id
+          req.user.id,
+          finalMediaUrl,
+          finalMediaType
         );
       }
     };
@@ -2165,11 +2631,14 @@ router.delete('/:id/chat/:messageId', protect, isRoomMember, async (req, res, ne
     const roomId = req.params.id;
     const scope = req.query.scope === 'everyone' ? 'everyone' : 'me';
     const message = await prisma.chatMessage.findFirst({
-      where: { id: req.params.messageId, roomId },
-      select: { id: true, userId: true, deletedFor: true, createdAt: true },
+      where: {
+        id: req.params.messageId,
+        ...getRetainedRoomRecordFilter(roomId, req.room.chatRetentionDays),
+      },
+      select: { id: true, userId: true, deletedFor: true, createdAt: true, expiresAt: true },
     });
 
-    if (!message) {
+    if (!message || isRoomRecordExpired(message, req.room.chatRetentionDays)) {
       return res.status(404).json({ success: false, message: 'Message not found' });
     }
 
@@ -2223,7 +2692,10 @@ router.post('/:id/chat/read', protect, isRoomMember, async (req, res, next) => {
     }
 
     const message = await prisma.chatMessage.findFirst({
-      where: { id: messageId, roomId },
+      where: {
+        id: messageId,
+        ...getRetainedRoomRecordFilter(roomId, req.room.chatRetentionDays),
+      },
       select: { id: true, createdAt: true },
     });
     if (!message) {
@@ -2235,38 +2707,40 @@ router.post('/:id/chat/read', protect, isRoomMember, async (req, res, next) => {
     const unread = await prisma.chatMessage.findMany({
       where: {
         roomId,
+        AND: [{ OR: getRetainedRoomRecordFilter(roomId, req.room.chatRetentionDays).OR }],
         createdAt: { lte: message.createdAt },
         NOT: { userId: userId },
+        type: 'user',
         reads: { none: { userId } },
       },
       select: { id: true },
-      take: 200,
     });
 
     if (unread.length > 0) {
-      // createMany has no skipDuplicates on SQLite, and the `reads: none` filter
-      // above already guarantees these rows do not exist. The unique index is
-      // still the real guard against a concurrent double-report.
-      await prisma.chatMessageRead.createMany({
-        data: unread.map(m => ({ messageId: m.id, roomId, userId })),
+      const readReceipts = unread.map(item => ({ messageId: item.id, roomId, userId }));
+      await createReceiptBatch(
+        prisma.chatMessageRead,
+        readReceipts,
+        row => ({ messageId_userId: { messageId: row.messageId, userId: row.userId } }),
+      );
+
+      const existingDeliveries = await prisma.chatMessageDelivery.findMany({
+        where: { messageId: { in: unread.map(item => item.id) }, userId },
+        select: { messageId: true },
       });
-      await Promise.all(unread.map(message =>
-        prisma.chatMessageDelivery.upsert({
-          where: { messageId_userId: { messageId: message.id, userId } },
-          create: { messageId: message.id, roomId, userId },
-          update: {},
-        }),
-      ));
+      const deliveredIds = new Set(existingDeliveries.map(receipt => receipt.messageId));
+      const deliveryReceipts = unread
+        .filter(item => !deliveredIds.has(item.id))
+        .map(item => ({ messageId: item.id, roomId, userId }));
+      await createReceiptBatch(
+        prisma.chatMessageDelivery,
+        deliveryReceipts,
+        row => ({ messageId_userId: { messageId: row.messageId, userId: row.userId } }),
+      );
 
       // Tell the room so senders' grey ticks can turn blue without a refetch.
       const io = req.app.get('io');
-      io?.to(roomId).emit('chat:read', {
-        roomId,
-        userId,
-        upToMessageId: message.id,
-        count: unread.length,
-      });
-      io?.to(`user:${userId}`).emit('chat:read', {
+      io?.to(roomId).to(`user:${userId}`).emit('chat:read', {
         roomId,
         userId,
         upToMessageId: message.id,
@@ -2274,7 +2748,103 @@ router.post('/:id/chat/read', protect, isRoomMember, async (req, res, next) => {
       });
     }
 
+    // The room list is based on ChatMessageRead, but the bell/app badge is
+    // based on Notification. Mark the matching room-message notifications as
+    // read too; otherwise opening a room leaves an apparently unrelated unread
+    // notification behind forever. SQLite stores JSON as text, so filter the
+    // small unread candidate set in JS instead of relying on JSON-path support.
+    const unreadNotifications = await prisma.notification.findMany({
+      where: { userId, type: 'room_chat_message', read: false },
+      select: { id: true, data: true },
+    });
+    const roomNotificationIds = unreadNotifications
+      .filter(notification => {
+        const data = typeof notification.data === 'string'
+          ? (() => { try { return JSON.parse(notification.data); } catch (_) { return {}; } })()
+          : (notification.data || {});
+        return String(data.roomId || '') === roomId;
+      })
+      .map(notification => notification.id);
+    if (roomNotificationIds.length > 0) {
+      await prisma.notification.updateMany({
+        where: { id: { in: roomNotificationIds } },
+        data: { read: true, readAt: new Date() },
+      });
+      const summary = await NotificationService.getUnreadSummary(userId);
+      const io = req.app.get('io');
+      io?.to(`user:${userId}`).emit('notification:counts', summary);
+      io?.to(`user:${userId}`).emit('notification:read', { ids: roomNotificationIds });
+    }
+
     return res.json({ success: true, marked: unread.length });
+  } catch (error) {
+    next(error);
+  }
+});
+
+// @route   GET /api/rooms/:id/chat/:messageId/info
+// @desc    Return per-member delivery and read receipts for a room message
+// @access  Private (sender and active room member)
+router.get('/:id/chat/:messageId/info', protect, isRoomMember, async (req, res, next) => {
+  try {
+    const roomId = req.params.id;
+    const message = await prisma.chatMessage.findFirst({
+      where: {
+        id: req.params.messageId,
+        ...getRetainedRoomRecordFilter(roomId, req.room.chatRetentionDays),
+      },
+      select: { id: true, userId: true, createdAt: true },
+    });
+
+    if (!message) {
+      return res.status(404).json({ success: false, message: 'Message not found' });
+    }
+    if (message.userId !== req.user.id) {
+      return res.status(403).json({ success: false, message: 'Only the sender can view message info' });
+    }
+
+    const activeMembers = (req.room.members || [])
+      .filter(member => member.status === 'active' && member.userId !== req.user.id)
+      .map(member => ({
+        userId: member.userId,
+        user: member.user,
+      }));
+    const ownerIsListed = activeMembers.some(member => member.userId === req.room.ownerId);
+    const [reads, deliveries, owner] = await Promise.all([
+      prisma.chatMessageRead.findMany({
+        where: { messageId: message.id },
+        select: { userId: true, readAt: true },
+      }),
+      prisma.chatMessageDelivery.findMany({
+        where: { messageId: message.id },
+        select: { userId: true, deliveredAt: true },
+      }),
+      req.room.ownerId !== req.user.id && !ownerIsListed
+        ? prisma.user.findUnique({
+            where: { id: req.room.ownerId },
+            select: { id: true, username: true, displayName: true, avatar: true },
+          })
+        : Promise.resolve(null),
+    ]);
+    if (owner) activeMembers.push({ userId: owner.id, user: owner });
+
+    const readByUser = new Map(reads.map(receipt => [receipt.userId, receipt.readAt]));
+    const deliveredByUser = new Map(deliveries.map(receipt => [receipt.userId, receipt.deliveredAt]));
+    const receipts = activeMembers.map(member => {
+      const readAt = readByUser.get(member.userId) || null;
+      const deliveredAt = deliveredByUser.get(member.userId) || null;
+      return {
+        userId: member.userId,
+        username: member.user?.username || 'Member',
+        displayName: member.user?.displayName || member.user?.username || 'Member',
+        avatar: member.user?.avatar || null,
+        status: readAt ? 'seen' : deliveredAt ? 'delivered' : 'sent',
+        readAt,
+        deliveredAt,
+      };
+    });
+
+    return res.json({ success: true, messageId: message.id, receipts });
   } catch (error) {
     next(error);
   }
@@ -2298,6 +2868,7 @@ router.post('/:id/chat/delivered', protect, isRoomMember, async (req, res, next)
       where: {
         id: { in: ids },
         roomId,
+        AND: [{ OR: getRetainedRoomRecordFilter(roomId, req.room.chatRetentionDays).OR }],
         userId: { not: userId },
         type: 'user',
         OR: [
@@ -2318,13 +2889,11 @@ router.post('/:id/chat/delivered', protect, isRoomMember, async (req, res, next)
     });
     const existingIds = new Set(existing.map(delivery => delivery.messageId));
     const newIds = receivedIds.filter(id => !existingIds.has(id));
-    await Promise.all(receivedIds.map(messageId =>
-      prisma.chatMessageDelivery.upsert({
-        where: { messageId_userId: { messageId, userId } },
-        create: { messageId, roomId, userId },
-        update: {},
-      }),
-    ));
+    await createReceiptBatch(
+      prisma.chatMessageDelivery,
+      newIds.map(messageId => ({ messageId, roomId, userId })),
+      row => ({ messageId_userId: { messageId: row.messageId, userId: row.userId } }),
+    );
 
     if (newIds.length > 0) {
       req.app.get('io')?.to(roomId).emit('chat:delivered', {
@@ -2344,26 +2913,35 @@ router.post('/:id/chat/delivered', protect, isRoomMember, async (req, res, next)
 // @access  Private (must be member)
 router.get('/:id/chat', protect, isRoomMember, async (req, res, next) => {
   try {
-    const { limit = 50, before, last_id } = req.query;
+    const { limit = 50, before, last_id, category } = req.query;
 
-    // Enforce room chat retention (max 5 days)
     const retentionDays = Math.min(5, Math.max(1, req.room.chatRetentionDays || 5));
-    const cutoff = new Date();
-    cutoff.setDate(cutoff.getDate() - retentionDays);
+    const now = new Date();
+    const retainedMessages = getRetainedRoomRecordFilter(req.params.id, retentionDays, now);
+    const pageSize = Number.parseInt(String(limit), 10);
+    if (!Number.isInteger(pageSize) || pageSize < 1) {
+      return res.status(400).json({ success: false, message: 'limit must be a positive integer' });
+    }
+    if (category && !['media', 'links', 'docs'].includes(String(category))) {
+      return res.status(400).json({ success: false, message: 'Invalid message category' });
+    }
 
     const whereClause = {
-      roomId: req.params.id,
-      createdAt: { gte: cutoff },
+      ...retainedMessages,
       OR: [
         { deletedFor: null },
         { NOT: { deletedFor: { contains: req.user.id } } },
       ],
     };
+    whereClause.AND = [{ OR: retainedMessages.OR }];
 
     // DELTA SYNC: If last_id provided, only fetch messages after that
     if (last_id) {
-      const lastMessage = await prisma.chatMessage.findUnique({
-        where: { id: last_id },
+      const lastMessage = await prisma.chatMessage.findFirst({
+        where: {
+          id: String(last_id),
+          ...retainedMessages,
+        },
         select: { createdAt: true }
       });
       
@@ -2373,18 +2951,36 @@ router.get('/:id/chat', protect, isRoomMember, async (req, res, next) => {
       }
     } else if (before) {
       // Legacy: Load older messages (pagination)
-      whereClause.createdAt = { gte: cutoff, lt: new Date(before) };
+      const beforeDate = new Date(String(before));
+      if (Number.isNaN(beforeDate.getTime())) {
+        return res.status(400).json({ success: false, message: 'before must be a valid date' });
+      }
+      whereClause.createdAt = { lt: beforeDate };
+    }
+
+    if (category === 'media') {
+      whereClause.AND.push({ mediaType: { in: ['image', 'video'] } });
+    } else if (category === 'docs') {
+      whereClause.AND.push({ mediaType: 'file' });
+    } else if (category === 'links') {
+      whereClause.AND.push({
+        OR: [
+          { content: { contains: 'http://' } },
+          { content: { contains: 'https://' } },
+          { content: { contains: 'www.' } },
+        ],
+      });
     }
 
     const messages = await prisma.chatMessage.findMany({
       where: whereClause,
       include: {
-        user: { select: { id: true, username: true, avatar: true } },
+        user: { select: { id: true, username: true, displayName: true, avatar: true } },
         reads: { select: { userId: true } },
         deliveries: { select: { userId: true } },
       },
       orderBy: { createdAt: 'desc' },
-      take: parseInt(limit)
+      take: Math.min(pageSize, 100)
     });
 
     // "Seen by everyone" means every OTHER active member has a read receipt.
@@ -2473,7 +3069,8 @@ router.put('/:id/members/:userId/approve', protect, isRoomAdmin, async (req, res
         roomId: req.room.id,
         userId: userId,
         content: `${approvedUser?.username || 'User'} joined the room`,
-        type: 'system'
+        type: 'system',
+        ...getRoomRecordTimestamps(req.room.chatRetentionDays),
       }
     });
 
@@ -2625,7 +3222,7 @@ router.put('/:id/premium', protect, isRoomOwner, async (req, res, next) => {
           owner: { select: { id: true, username: true } },
           members: {
             include: {
-              user: { select: { id: true, username: true, avatar: true } }
+              user: { select: { id: true, username: true, displayName: true, avatar: true } }
             }
           },
           tasks: true
@@ -2712,7 +3309,7 @@ router.put('/:id/settings', protect, isRoomAdmin, async (req, res, next) => {
 
     if (chatRetentionDays !== undefined) {
       const days = Number(chatRetentionDays);
-      if (!Number.isFinite(days) || days < 1 || days > 5) {
+      if (!Number.isInteger(days) || days < 1 || days > 5) {
         return res.status(400).json({
           success: false,
           message: 'chatRetentionDays must be a number between 1 and 5'
@@ -2721,30 +3318,81 @@ router.put('/:id/settings', protect, isRoomAdmin, async (req, res, next) => {
       updateData.chatRetentionDays = days;
     }
 
-    const room = await prisma.room.update({
-      where: { id: req.params.id },
-      data: updateData,
-      include: {
-        owner: { select: { id: true, username: true } },
-        members: {
-          include: {
-            user: { select: { id: true, username: true, avatar: true } }
-          }
-        },
-        tasks: true
+    const retentionChanged = updateData.chatRetentionDays !== undefined
+      && updateData.chatRetentionDays !== req.room.chatRetentionDays;
+    const room = await prisma.$transaction(async tx => {
+      if (retentionChanged) {
+        const changesInLastDay = await tx.roomRetentionChange.count({
+          where: {
+            roomId: req.room.id,
+            changedAt: { gte: new Date(Date.now() - 24 * 60 * 60 * 1000) },
+          },
+        });
+        if (changesInLastDay >= 3) {
+          const rateLimitError = new Error('Room retention can only be changed three times in 24 hours');
+          rateLimitError.status = 429;
+          throw rateLimitError;
+        }
       }
+
+      const updatedRoom = await tx.room.update({
+        where: { id: req.params.id },
+        data: updateData,
+        include: {
+          owner: { select: { id: true, username: true } },
+          members: {
+            include: {
+              user: { select: { id: true, username: true, avatar: true } }
+            }
+          },
+          tasks: true
+        }
+      });
+      let retentionMessage = null;
+      if (retentionChanged) {
+        await tx.roomRetentionChange.create({
+          data: {
+            roomId: req.room.id,
+            changedById: req.user.id,
+            previousDays: req.room.chatRetentionDays,
+            newDays: updateData.chatRetentionDays,
+          },
+        });
+        retentionMessage = await tx.chatMessage.create({
+          data: {
+            roomId: req.room.id,
+            userId: req.user.id,
+            content: `${req.user.username} changed room chat retention from ${req.room.chatRetentionDays} to ${updateData.chatRetentionDays} days. This applies to new messages only.`,
+            type: 'system',
+            ...getRoomRecordTimestamps(updateData.chatRetentionDays),
+          },
+          include: { user: { select: { id: true, username: true, displayName: true, avatar: true } } },
+        });
+      }
+      return { room: updatedRoom, retentionMessage };
     });
+    const { room: updatedRoom, retentionMessage } = room;
 
     // Emit socket event
     const io = req.app.get('io');
-    const roomEvent = formatRoomEvent(room, req.user?.id);
-    io.to(room.id).emit('room:updated', roomEvent);
-    io.to(room.id).emit('room:settingsUpdated', roomEvent);
+    const roomEvent = formatRoomEvent(updatedRoom, req.user?.id);
+    io.to(updatedRoom.id).emit('room:updated', roomEvent);
+    io.to(updatedRoom.id).emit('room:settingsUpdated', roomEvent);
+    if (retentionMessage) {
+      io.to(updatedRoom.id).emit('chat:message', {
+        message: {
+          ...retentionMessage,
+          _id: retentionMessage.id,
+          message: retentionMessage.content,
+          messageType: retentionMessage.type,
+        },
+      });
+    }
 
     logger.info('Room settings updated');
     res.json({
       success: true,
-      room: formatRoomResponse(room, req.user?.id)
+      room: formatRoomResponse(updatedRoom, req.user?.id)
     });
   } catch (error) {
     next(error);

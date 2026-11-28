@@ -30,10 +30,10 @@ const CATEGORIES = {
 };
 
 const RARITY = {
-  common:    { id: 'common',    color: '#38bdf8', glow: '#38bdf880' },
-  rare:      { id: 'rare',      color: '#8b5cf6', glow: '#8b5cf680' },
-  epic:      { id: 'epic',      color: '#ec4899', glow: '#ec489980' },
-  legendary: { id: 'legendary', color: '#f59e0b', glow: '#f59e0b80' },
+  common:    { id: 'common',    label: 'Common',    color: '#38bdf8', glow: '#38bdf880' },
+  rare:      { id: 'rare',      label: 'Rare',      color: '#8b5cf6', glow: '#8b5cf680' },
+  epic:      { id: 'epic',      label: 'Epic',      color: '#ec4899', glow: '#ec489980' },
+  legendary: { id: 'legendary', label: 'Legendary', color: '#f59e0b', glow: '#f59e0b80' },
 };
 
 /**

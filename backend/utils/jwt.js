@@ -10,9 +10,9 @@ exports.generateToken = (userId) => {
 };
 
 // Generate refresh token
-exports.generateRefreshToken = (userId) => {
+exports.generateRefreshToken = (userId, tokenVersion = 0) => {
   return jwt.sign(
-    { id: userId },
+    { id: userId, ver: tokenVersion },
     process.env.JWT_REFRESH_SECRET,
     { expiresIn: process.env.JWT_REFRESH_EXPIRES_IN || '7d' }
   );
@@ -47,7 +47,7 @@ const toPublicProfile = (user) => ({
 // Send token response
 exports.sendTokenResponse = (user, statusCode, res) => {
   const token = exports.generateToken(user.id);
-  const refreshToken = exports.generateRefreshToken(user.id);
+  const refreshToken = exports.generateRefreshToken(user.id, user.tokenVersion ?? 0);
 
   res.status(statusCode).json({
     success: true,

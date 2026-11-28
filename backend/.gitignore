@@ -9,3 +9,4 @@ coverage/
 dist/
 build/
 backend/prisma/dev.db
+.env.supabase

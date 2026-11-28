@@ -10,6 +10,12 @@ const { calculateTaskXp } = require('../utils/xp');
 const cloudinaryService = require('../services/cloudinaryService');
 const { evaluateAndUnlock } = require('../services/trophyService');
 const { getLocalDayKey, recordDailyActivity, shiftDayKey } = require('../utils/streak');
+const {
+  getRoomRecordTimestamps,
+  getRoomRecordExpiryWithParent,
+  isRoomRecordExpired,
+  getRetainedRoomRecordFilter,
+} = require('../utils/roomRetention');
 
 // Fire-and-forget trophy evaluator. Never throws into the calling route.
 function fireTrophyCheck(userId) {
@@ -145,7 +151,7 @@ router.get('/:roomId/tasks', protect, isRoomMember, async (req, res, next) => {
 // @access  Private (room owner or admin)
 router.post('/:roomId/tasks', protect, isRoomAdmin, validate(createTaskSchema), async (req, res, next) => {
   try {
-    const { title, description, points, taskType, frequency, daysOfWeek, dueDate, hasThread } = req.body;
+    const { title, description, points, taskType, frequency, daysOfWeek, dueDate, hasThread, groupReminderTime, groupReminderTimezone } = req.body;
 
     // Owners and room admins may manage tasks.
     const isManager = req.roomRole === 'owner' || req.roomRole === 'admin';
@@ -185,7 +191,9 @@ router.post('/:roomId/tasks', protect, isRoomAdmin, validate(createTaskSchema), 
         dueDate: finalTaskType === 'one-time' ? new Date(dueDate) : null,
         points: points || 10,
         isActive: true,
-        hasThread: hasThread === true
+        hasThread: hasThread === true,
+        groupReminderTime: groupReminderTime || null,
+        groupReminderTimezone: groupReminderTime ? (groupReminderTimezone || 'UTC') : null
       }
     });
 
@@ -289,7 +297,7 @@ router.put('/:roomId/tasks/:taskId', protect, isRoomAdmin, validate(updateTaskSc
     }
 
     // Update fields
-    const { title, description, points, taskType, frequency, daysOfWeek, dueDate, isActive, hasThread } = req.body;
+    const { title, description, points, taskType, frequency, daysOfWeek, dueDate, isActive, hasThread, groupReminderTime, groupReminderTimezone } = req.body;
     const updateData = {};
 
     if (title) updateData.title = title;
@@ -304,6 +312,13 @@ router.put('/:roomId/tasks/:taskId', protect, isRoomAdmin, validate(updateTaskSc
     }
     if (isActive !== undefined) updateData.isActive = isActive;
     if (hasThread !== undefined) updateData.hasThread = hasThread;
+    if (groupReminderTime !== undefined) {
+      updateData.groupReminderTime = groupReminderTime || null;
+      updateData.groupReminderTimezone = groupReminderTime ? (groupReminderTimezone || 'UTC') : null;
+      updateData.lastGroupReminderAt = null;
+    } else if (groupReminderTimezone !== undefined) {
+      updateData.groupReminderTimezone = groupReminderTimezone || null;
+    }
 
     const updatedTask = await prisma.roomTask.update({
       where: { id: req.params.taskId },
@@ -1055,6 +1070,16 @@ router.put('/:roomId/tasks/:taskId/assign/:userId', protect, isRoomMember, async
       });
     }
 
+    const task = await prisma.roomTask.findUnique({
+      where: { id: req.params.taskId }
+    });
+    if (!task || task.roomId !== req.params.roomId) {
+      return res.status(404).json({
+        success: false,
+        message: 'Assignment not found'
+      });
+    }
+
     const assignment = await prisma.roomTaskAssignment.findUnique({
       where: {
         taskId_userId: {
@@ -1089,10 +1114,6 @@ router.put('/:roomId/tasks/:taskId/assign/:userId', protect, isRoomMember, async
     });
 
     // Update task status if all assignments are accepted
-    const task = await prisma.roomTask.findUnique({
-      where: { id: req.params.taskId }
-    });
-
     const allAssignments = await prisma.roomTaskAssignment.findMany({
       where: { taskId: req.params.taskId }
     });
@@ -1143,6 +1164,7 @@ router.put('/:roomId/tasks/:taskId/assign/:userId', protect, isRoomMember, async
 router.get('/:roomId/tasks/calendar', protect, isRoomMember, async (req, res, next) => {
   try {
     const { startDate, endDate } = req.query;
+    const summaryOnly = req.query.summary === 'true';
     
     if (!startDate || !endDate) {
       return res.status(400).json({
@@ -1151,9 +1173,20 @@ router.get('/:roomId/tasks/calendar', protect, isRoomMember, async (req, res, ne
       });
     }
 
-    const start = new Date(startDate);
-    const end = new Date(endDate);
-    end.setHours(23, 59, 59, 999);
+    const start = new Date(`${startDate}T00:00:00.000Z`);
+    const end = new Date(`${endDate}T23:59:59.999Z`);
+    if (Number.isNaN(start.getTime()) || Number.isNaN(end.getTime()) || start > end) {
+      return res.status(400).json({
+        success: false,
+        message: 'A valid date range is required',
+      });
+    }
+    if (end.getTime() - start.getTime() > 62 * 24 * 60 * 60 * 1000) {
+      return res.status(400).json({
+        success: false,
+        message: 'Date range cannot exceed 62 days',
+      });
+    }
 
     // Get all tasks for the room
     const tasks = await prisma.roomTask.findMany({
@@ -1164,21 +1197,26 @@ router.get('/:roomId/tasks/calendar', protect, isRoomMember, async (req, res, ne
     });
 
     // Get all completions in the date range
-    const completions = await prisma.taskCompletion.findMany({
-      where: {
-        roomId: req.params.roomId,
-        completedAt: {
-          gte: start,
-          lte: end
-        }
+    const completionWhere = {
+      roomId: req.params.roomId,
+      completionDate: {
+        gte: String(startDate),
+        lte: String(endDate),
       },
-      include: {
-        user: { select: { id: true, username: true, avatar: true } }
-      }
+    };
+    if (summaryOnly) completionWhere.userId = req.user.id;
+    const completions = await prisma.taskCompletion.findMany({
+      where: completionWhere,
+      ...(summaryOnly ? {} : {
+        include: {
+          user: { select: { id: true, username: true, avatar: true } }
+        },
+      }),
     });
 
-    // Get all assignments
-    const assignments = await prisma.roomTaskAssignment.findMany({
+    // Calendar markers need counts only; avoid returning repeated task,
+    // completion and assignment objects for every day in a month.
+    const assignments = summaryOnly ? [] : await prisma.roomTaskAssignment.findMany({
       where: {
         taskId: { in: tasks.map(t => t.id) }
       },
@@ -1189,23 +1227,47 @@ router.get('/:roomId/tasks/calendar', protect, isRoomMember, async (req, res, ne
 
     // Organize tasks by date
     const tasksByDate = {};
+    const activityByDate = {};
     const currentDate = new Date(start);
     
     while (currentDate <= end) {
       const dateStr = currentDate.toISOString().split('T')[0];
-      tasksByDate[dateStr] = [];
-      currentDate.setDate(currentDate.getDate() + 1);
+      if (summaryOnly) {
+        activityByDate[dateStr] = { taskCount: 0, completedTaskCount: 0 };
+      } else {
+        tasksByDate[dateStr] = [];
+      }
+      currentDate.setUTCDate(currentDate.getUTCDate() + 1);
+    }
+
+    const completionsByTaskAndDate = new Map();
+    for (const completion of completions) {
+      const key = `${completion.taskId}:${completion.completionDate}`;
+      const taskCompletions = completionsByTaskAndDate.get(key) || [];
+      taskCompletions.push(completion);
+      completionsByTaskAndDate.set(key, taskCompletions);
+    }
+
+    const assignmentsByTask = new Map();
+    for (const assignment of assignments) {
+      const taskAssignments = assignmentsByTask.get(assignment.taskId) || [];
+      taskAssignments.push(assignment);
+      assignmentsByTask.set(assignment.taskId, taskAssignments);
     }
 
     // Helper to check if task should appear on a specific date
     const shouldTaskAppearOnDate = (task, date) => {
-      const dayOfWeek = date.getDay(); // 0 = Sunday, 1 = Monday, etc.
-      
+      const dateStr = date.toISOString().split('T')[0];
+      const timezone = req.user.timezone || 'UTC';
+      const createdDate = task.createdAt ? getLocalDayKey(task.createdAt, timezone) : null;
+      if (createdDate && createdDate > dateStr) return false;
+      const dayOfWeek = date.getUTCDay(); // 0 = Sunday, 1 = Monday, etc.
+
       const taskType = normalizeTaskType(task.taskType);
       if (taskType === 'daily') {
         return true;
       } else if (taskType === 'one-time') {
-        return !!task.dueDate && task.dueDate.toISOString().split('T')[0] === date.toISOString().split('T')[0];
+        return !!task.dueDate && getLocalDayKey(task.dueDate, timezone) === dateStr;
       } else if (taskType === 'custom' && task.daysOfWeek) {
         const days = task.daysOfWeek.split(',').map(d => parseInt(d));
         return days.includes(dayOfWeek);
@@ -1220,35 +1282,33 @@ router.get('/:roomId/tasks/calendar', protect, isRoomMember, async (req, res, ne
         if (shouldTaskAppearOnDate(task, currentDate)) {
           const dateStr = currentDate.toISOString().split('T')[0];
           
-          // Get completions for this task and date
-          const taskCompletions = completions.filter(c => 
-            c.taskId === task.id && 
-            c.completionDate === dateStr
-          );
-
-          // Get assignments for this task
-          const taskAssignments = assignments.filter(a => a.taskId === task.id);
-
-          tasksByDate[dateStr].push({
-            ...task,
-            taskType: normalizeTaskType(task.taskType),
-            _id: task.id,
-            completions: taskCompletions.map(c => ({
-              userId: c.user.id,
-              username: c.user.username,
-              avatar: c.user.avatar,
-              completedAt: c.completedAt
-            })),
-            assignments: taskAssignments.map(a => ({
-              userId: a.user.id,
-              username: a.user.username,
-              avatar: a.user.avatar,
-              status: a.status,
-              assignedAt: a.assignedAt
-            }))
-          });
+          const taskCompletions = completionsByTaskAndDate.get(`${task.id}:${dateStr}`) || [];
+          if (summaryOnly) {
+            activityByDate[dateStr].taskCount += 1;
+            if (taskCompletions.length > 0) activityByDate[dateStr].completedTaskCount += 1;
+          } else {
+            const taskAssignments = assignmentsByTask.get(task.id) || [];
+            tasksByDate[dateStr].push({
+              ...task,
+              taskType: normalizeTaskType(task.taskType),
+              _id: task.id,
+              completions: taskCompletions.map(c => ({
+                userId: c.user.id,
+                username: c.user.username,
+                avatar: c.user.avatar,
+                completedAt: c.completedAt
+              })),
+              assignments: taskAssignments.map(a => ({
+                userId: a.user.id,
+                username: a.user.username,
+                avatar: a.user.avatar,
+                status: a.status,
+                assignedAt: a.assignedAt
+              }))
+            });
+          }
         }
-        currentDate.setDate(currentDate.getDate() + 1);
+        currentDate.setUTCDate(currentDate.getUTCDate() + 1);
       }
     });
 
@@ -1256,7 +1316,7 @@ router.get('/:roomId/tasks/calendar', protect, isRoomMember, async (req, res, ne
       success: true,
       startDate: startDate,
       endDate: endDate,
-      tasksByDate: tasksByDate
+      ...(summaryOnly ? { activityByDate } : { tasksByDate })
     });
   } catch (error) {
     next(error);
@@ -1268,13 +1328,21 @@ router.get('/:roomId/tasks/calendar', protect, isRoomMember, async (req, res, ne
 // @access  Private (must be member)
 router.get('/:roomId/tasks/:taskId/nodes', protect, isRoomMember, async (req, res, next) => {
   try {
+    const retainedNodes = getRetainedRoomRecordFilter(
+      req.params.roomId,
+      req.room.chatRetentionDays,
+    );
     const nodes = await prisma.roomTaskNode.findMany({
       where: {
         taskId: req.params.taskId,
-        roomId: req.params.roomId,
-        OR: [
-          { deletedFor: null },
-          { NOT: { deletedFor: { contains: req.user.id } } },
+        AND: [
+          { OR: retainedNodes.OR },
+          {
+            OR: [
+              { deletedFor: null },
+              { NOT: { deletedFor: { contains: req.user.id } } },
+            ],
+          },
         ],
       },
       include: {
@@ -1301,7 +1369,7 @@ router.get('/:roomId/tasks/:taskId/nodes', protect, isRoomMember, async (req, re
 // @access  Private (must be member)
 router.post('/:roomId/tasks/:taskId/nodes', protect, isRoomMember, async (req, res, next) => {
   try {
-    const { type, content, mediaUrl, status, clientReferenceId, replyToId, replyToText, replyToUsername } = req.body;
+    const { type, content, mediaUrl, status, clientReferenceId, replyToId } = req.body;
 
     const task = await prisma.roomTask.findUnique({
       where: { id: req.params.taskId }
@@ -1322,22 +1390,53 @@ router.post('/:roomId/tasks/:taskId/nodes', protect, isRoomMember, async (req, r
       });
     }
 
+    let replyToRecord = null;
+    if (replyToId) {
+      if (typeof replyToId !== 'string') {
+        return res.status(400).json({ success: false, message: 'Invalid task-thread reply target' });
+      }
+      const now = new Date();
+      replyToRecord = await prisma.roomTaskNode.findFirst({
+        where: {
+          id: replyToId,
+          taskId: task.id,
+          ...getRetainedRoomRecordFilter(req.params.roomId, req.room.chatRetentionDays, now),
+        },
+        select: {
+          content: true,
+          createdAt: true,
+          expiresAt: true,
+          user: { select: { username: true } },
+        },
+      });
+      if (!replyToRecord || isRoomRecordExpired(replyToRecord, req.room.chatRetentionDays, now)) {
+        return res.status(404).json({ success: false, message: 'The task-thread reply target is unavailable' });
+      }
+    }
+
     // `completion` was never defined in this scope and completionId is not a
     // RoomTaskNode field, so every node create threw a ReferenceError and 500'd.
     // PROOF nodes are linked to a completion by task + author + day on read, so
     // there is nothing to write here.
+    const recordTimestamps = getRoomRecordTimestamps(req.room.chatRetentionDays);
+    recordTimestamps.expiresAt = getRoomRecordExpiryWithParent(
+      req.room.chatRetentionDays,
+      recordTimestamps.createdAt,
+      replyToRecord,
+    );
     const node = await prisma.roomTaskNode.create({
       data: {
       roomId: req.params.roomId,
       taskId: req.params.taskId,
       userId: req.user.id,
+        ...recordTimestamps,
         type: type || 'MESSAGE',
         content: content || null,
         mediaUrl: mediaUrl || null,
         status: status || 'PENDING',
         replyToId: replyToId || null,
-        replyToText: replyToText || null,
-        replyToUsername: replyToUsername || null
+        replyToText: replyToRecord?.content?.slice(0, 200) || null,
+        replyToUsername: replyToRecord?.user?.username || null
       },
       include: {
         user: { select: { id: true, username: true, avatar: true } }
@@ -1418,7 +1517,12 @@ router.put('/:roomId/tasks/:taskId/nodes/:nodeId', protect, isRoomMember, async 
       where: { id: req.params.nodeId }
     });
 
-    if (!existingNode || existingNode.taskId !== req.params.taskId) {
+    if (
+      !existingNode
+      || existingNode.roomId !== req.params.roomId
+      || existingNode.taskId !== req.params.taskId
+      || isRoomRecordExpired(existingNode, req.room.chatRetentionDays)
+    ) {
       return res.status(404).json({
         success: false,
         message: 'Node not found'
@@ -1475,7 +1579,12 @@ router.delete('/:roomId/tasks/:taskId/nodes/:nodeId', protect, isRoomMember, asy
       where: { id: req.params.nodeId }
     });
 
-    if (!node || node.taskId !== req.params.taskId) {
+    if (
+      !node
+      || node.roomId !== req.params.roomId
+      || node.taskId !== req.params.taskId
+      || isRoomRecordExpired(node, req.room.chatRetentionDays)
+    ) {
       return res.status(404).json({
         success: false,
         message: 'Node not found'

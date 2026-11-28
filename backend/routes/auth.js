@@ -6,11 +6,14 @@ const rateLimit = require('express-rate-limit');
 const { prisma } = require('../config/database');
 const { protect } = require('../middleware/auth');
 const { validate, registerSchema, loginSchema, updateProfileSchema } = require('../middleware/validation');
-const { sendTokenResponse, verifyRefreshToken, generateToken } = require('../utils/jwt');
+const { sendTokenResponse, verifyRefreshToken, generateToken, generateRefreshToken } = require('../utils/jwt');
 const logger = require('../utils/logger');
 const cloudinaryService = require('../services/cloudinaryService');
-const { recordDailyActivity } = require('../utils/streak');
+const { getStreakStatus } = require('../utils/streak');
 const { updateUserLocation } = require('../services/locationService');
+const { isEmailBlocked, hashEmail, blockedResponseBody } = require('../utils/deletedAccountEmail');
+const NotificationService = require('../services/notificationService');
+const PushNotificationService = require('../services/pushNotificationService');
 
 const loginRateLimit = rateLimit({
   windowMs: 15 * 60 * 1000,
@@ -34,6 +37,7 @@ const authUserSelect = {
   email: true,
   password: true,
   username: true,
+  displayName: true,
   avatar: true,
   bio: true,
   timezone: true,
@@ -43,50 +47,57 @@ const authUserSelect = {
   onboardingCompleted: true,
   streak: true,
   longestStreak: true,
+  lastStreakDate: true,
   totalTasksCompleted: true,
   xp: true,
   createdAt: true
 };
 
-// Helper to convert user to public profile
-const toPublicProfile = (user) => ({
-  id: user.id,
-  email: user.email,
-  username: user.username,
-  avatar: user.avatar,
-  coverImage: user.coverImage || null,
-  bio: user.bio,
-  timezone: user.timezone,
-  city: user.city || null,
-  country: user.country || null,
-  countryCode: user.countryCode || null,
-  onboardingCompleted: user.onboardingCompleted,
-  streak: user.streak,
-  longestStreak: user.longestStreak,
-  totalTasksCompleted: user.totalTasksCompleted,
-  xp: user.xp || 0,
-  createdAt: user.createdAt
-});
-
-function emitStreakUpdate(req, result, activityType) {
-  if (!result?.changed) return;
-  req.app.get('io')?.to(`user:${req.user.id}`).emit('streak:updated', {
-    userId: req.user.id,
-    streak: result.streak,
-    longestStreak: result.longestStreak,
-    streakChanged: true,
-    activityDate: result.activityDate,
-    activityType,
+// Helper to convert user to public profile.
+// `streak` is the live value (a lapsed streak reads 0) and `checkedInToday` lets
+// clients show the check-in state without doing their own timezone maths.
+const toPublicProfile = (user) => {
+  const { streak, checkedInToday } = getStreakStatus({
+    streak: user.streak,
+    timezone: user.timezone,
+    lastStreakDate: user.lastStreakDate,
   });
-}
+
+  return {
+    id: user.id,
+    email: user.email,
+    displayName: user.displayName || user.username,
+    username: user.username,
+    avatar: user.avatar,
+    coverImage: user.coverImage || null,
+    bio: user.bio,
+    timezone: user.timezone,
+    city: user.city || null,
+    country: user.country || null,
+    countryCode: user.countryCode || null,
+    onboardingCompleted: user.onboardingCompleted,
+    streak,
+    checkedInToday,
+    longestStreak: user.longestStreak,
+    totalTasksCompleted: user.totalTasksCompleted,
+    xp: user.xp || 0,
+    createdAt: user.createdAt
+  };
+};
 
 // @route   POST /api/auth/register
 // @desc    Register a new user
 // @access  Public
 router.post('/register', registrationRateLimit, validate(registerSchema), async (req, res, next) => {
   try {
-    const { email, password, username, timezone } = req.body;
+    const { email, password, username, displayName, inviterUsername, timezone } = req.body;
     const normalizedEmail = email.trim().toLowerCase();
+
+    // A deleted account keeps its email blocked: refuse to register it again.
+    const emailBlocked = await isEmailBlocked(normalizedEmail);
+    if (emailBlocked) {
+      return res.status(403).json(blockedResponseBody());
+    }
 
     // Check if user exists
     const existingUser = await prisma.user.findFirst({
@@ -116,9 +127,81 @@ router.post('/register', registrationRateLimit, validate(registerSchema), async 
         email: normalizedEmail,
         password: hashedPassword,
         username,
-        timezone: timezone || 'UTC'
+        displayName: displayName?.trim() || username,
+        displayNameNormalized: (displayName?.trim() || username).toLowerCase(),
+        timezone: timezone || 'UTC',
       }
     });
+
+    if (inviterUsername && inviterUsername !== username) {
+      const inviter = await prisma.user.findUnique({
+        where: { username: inviterUsername },
+        select: { id: true },
+      });
+      if (inviter) {
+        await prisma.user.update({
+          where: { id: user.id },
+          data: { invitedById: inviter.id },
+        });
+        const friendRequest = await prisma.friend.create({
+          data: {
+            fromUserId: user.id,
+            toUserId: inviter.id,
+            source: 'invite',
+            status: 'pending',
+          },
+        });
+
+        const io = req.app.get('io');
+        io?.to(`user:${inviter.id}`).emit('friend:request', {
+          request: { ...friendRequest, _id: friendRequest.id },
+          requester: { _id: user.id, username: user.username },
+          message: null,
+        });
+
+        let inviterOnline = false;
+        if (typeof io?.isUserOnline === 'function') {
+          try {
+            inviterOnline = io.isUserOnline(inviter.id);
+          } catch (error) {
+            logger.warn('Unable to verify inviter socket state; suppressing invite push');
+            inviterOnline = true;
+          }
+        } else if (io?.in) {
+          try {
+            inviterOnline = (await io.in(`user:${inviter.id}`).fetchSockets()).length > 0;
+          } catch (error) {
+            logger.warn('Unable to verify inviter socket state; suppressing invite push');
+            inviterOnline = true;
+          }
+        }
+
+        if (!inviterOnline) {
+          try {
+            await NotificationService.createNotification({
+              recipientId: inviter.id,
+              type: 'friend_request',
+              title: 'New Friend Request',
+              message: `${user.username} sent you a friend request`,
+              entityId: friendRequest.id,
+              data: {
+                requesterId: user.id,
+                friendId: user.id,
+                requestId: friendRequest.id,
+              },
+            });
+          } catch (error) {
+            logger.warn('Could not create invite friend-request notification');
+          }
+          PushNotificationService.notifyFriendRequest(
+            inviter.id,
+            user.username,
+            user.id,
+            friendRequest.id,
+          ).catch(() => logger.error('Push notification failed for invite friend request'));
+        }
+      }
+    }
 
      await updateUserLocation(req, user.id, prisma);
      logger.info('New user registered');
@@ -135,6 +218,12 @@ router.post('/login', loginRateLimit, validate(loginSchema), async (req, res, ne
   try {
     const { email, password, timezone } = req.body;
     const normalizedEmail = email.trim().toLowerCase();
+
+    // A deleted account keeps its email blocked; fail closed before touching the password.
+    const emailBlocked = await isEmailBlocked(normalizedEmail);
+    if (emailBlocked) {
+      return res.status(403).json(blockedResponseBody());
+    }
 
     // Check for user
     let user = await prisma.user.findUnique({
@@ -175,18 +264,6 @@ router.post('/login', loginRateLimit, validate(loginSchema), async (req, res, ne
       logger.info('User timezone updated');
     }
 
-    const streakResult = await recordDailyActivity({
-      userId: user.id,
-      timezone: timezone || user.timezone || 'UTC',
-    });
-    if (streakResult) {
-      user = {
-        ...user,
-        streak: streakResult.streak,
-        longestStreak: streakResult.longestStreak,
-      };
-    }
-
      await updateUserLocation(req, user.id, prisma);
      logger.info('User logged in');
     sendTokenResponse(user, 200, res);
@@ -209,27 +286,6 @@ router.get('/google/callback',
   passport.authenticate('google', { failureRedirect: '/login' }),
   async (req, res, next) => {
     try {
-      const streakResult = await recordDailyActivity({
-        userId: req.user.id,
-        timezone: req.user.timezone || 'UTC',
-      });
-      if (streakResult) {
-        req.user = {
-          ...req.user,
-          streak: streakResult.streak,
-          longestStreak: streakResult.longestStreak,
-        };
-        if (streakResult.changed) {
-          req.app.get('io')?.to(`user:${req.user.id}`).emit('streak:updated', {
-            userId: req.user.id,
-            streak: streakResult.streak,
-            longestStreak: streakResult.longestStreak,
-            streakChanged: true,
-            activityDate: streakResult.activityDate,
-            activityType: 'login',
-          });
-        }
-      }
       await updateUserLocation(req, req.user.id, prisma);
       sendTokenResponse(req.user, 200, res);
     } catch (error) {
@@ -271,10 +327,22 @@ router.post('/refresh', async (req, res, next) => {
       });
     }
 
+    // Global revocation: bumping tokenVersion invalidates every refresh token
+    // issued before the bump (password change, logout-all, account recovery).
+    if ((decoded.ver ?? 0) !== (user.tokenVersion ?? 0)) {
+      return res.status(401).json({
+        success: false,
+        message: 'Refresh token revoked'
+      });
+    }
+
     const newToken = generateToken(user.id);
+    // Rotate the refresh token on every use so a leaked token has a short life.
+    const newRefreshToken = generateRefreshToken(user.id, user.tokenVersion ?? 0);
     res.json({
       success: true,
-      token: newToken
+      token: newToken,
+      refreshToken: newRefreshToken
     });
   } catch (error) {
     next(error);
@@ -286,18 +354,9 @@ router.post('/refresh', async (req, res, next) => {
 // @access  Private
 router.get('/profile', protect, async (req, res, next) => {
   try {
-    const streakResult = await recordDailyActivity({
-      userId: req.user.id,
-      timezone: req.user.timezone || 'UTC',
-    });
-    emitStreakUpdate(req, streakResult, 'app_open');
     res.json({
       success: true,
-      user: toPublicProfile({
-        ...req.user,
-        streak: streakResult?.streak ?? req.user.streak,
-        longestStreak: streakResult?.longestStreak ?? req.user.longestStreak,
-      })
+      user: toPublicProfile(req.user)
     });
   } catch (error) {
     next(error);
@@ -309,10 +368,37 @@ router.get('/profile', protect, async (req, res, next) => {
 // @access  Private
 router.put('/profile', protect, validate(updateProfileSchema), async (req, res, next) => {
   try {
-    const { username, avatar, bio, timezone, onboardingCompleted, coverImage } = req.body;
+    const { username, displayName, avatar, bio, timezone, onboardingCompleted, coverImage } = req.body;
+
+    // 30-day username change limit (Plan 1 §4)
+    if (username) {
+      const user = await prisma.user.findUnique({
+        where: { id: req.user.id },
+        select: { username: true, usernameChangedAt: true },
+      });
+      if (user && user.username !== username && /^[a-z0-9_]{3,20}$/.test(user.username)) {
+        const changedAt = user.usernameChangedAt;
+        if (changedAt) {
+          const daysSinceChange = (Date.now() - changedAt.getTime()) / (1000 * 60 * 60 * 24);
+          if (daysSinceChange < 30) {
+            return res.status(400).json({
+              success: false,
+              message: `Username can only be changed once every 30 days. ${Math.ceil(30 - daysSinceChange)} day(s) remaining.`,
+            });
+          }
+        }
+      }
+    }
 
     const updateData = {};
-    if (username) updateData.username = username;
+    if (username) {
+      updateData.username = username;
+      updateData.usernameChangedAt = new Date();
+    }
+    if (displayName !== undefined) {
+      updateData.displayName = displayName;
+      updateData.displayNameNormalized = displayName.toLowerCase();
+    }
     if (bio !== undefined) updateData.bio = bio;
     if (timezone !== undefined) updateData.timezone = timezone;
     if (onboardingCompleted !== undefined) updateData.onboardingCompleted = onboardingCompleted;
@@ -368,10 +454,36 @@ router.post('/logout', protect, (req, res) => {
 router.delete('/account', protect, async (req, res, next) => {
   try {
     const userId = req.user.id;
+    const { confirm, password } = req.body || {};
 
-    // Delete user (cascades will handle related data due to onDelete: Cascade in schema)
-    await prisma.user.delete({
-      where: { id: userId }
+    // Destructive flow: the client asks with confirm: 'DELETE' and, for password
+    // accounts, proves it with the current password. The server re-validates both.
+    if (confirm !== 'DELETE') {
+      return res.status(400).json({ success: false, message: 'Deletion requires confirmation.' });
+    }
+
+    const user = await prisma.user.findUnique({
+      where: { id: userId },
+      select: { id: true, email: true, password: true },
+    });
+
+    if (!user) {
+      return res.status(404).json({ success: false, message: 'User not found.' });
+    }
+
+    if (user.password) {
+      const passwordMatches = await bcrypt.compare(String(password || ''), user.password);
+      if (!passwordMatches) {
+        return res.status(400).json({ success: false, message: 'Incorrect password.' });
+      }
+    }
+
+    // One transaction: block the email, then delete the user. Cascades handle related data.
+    await prisma.$transaction(async (tx) => {
+      await tx.deletedAccountEmail.create({
+        data: { emailHash: hashEmail(user.email) },
+      });
+      await tx.user.delete({ where: { id: userId } });
     });
 
     logger.info('User account deleted');

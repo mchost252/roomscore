@@ -65,7 +65,7 @@ async function surfaceDueRadar() {
     }
     return dueItems.length;
   } catch (error) {
-    logger.error('Radar reminder sweep failed:', error);
+    logger.error('Radar reminder sweep failed');
     return 0;
   }
 }
@@ -73,8 +73,8 @@ async function surfaceDueRadar() {
 let interval = null;
 function startRadarReminderService() {
   if (interval) return;
-  setTimeout(() => surfaceDueRadar().catch(() => {}), 30_000);
-  interval = setInterval(() => surfaceDueRadar().catch(() => {}), 15 * 60 * 1000);
+  setTimeout(() => { void surfaceDueRadar(); }, 30_000);
+  interval = setInterval(() => { void surfaceDueRadar(); }, 15 * 60 * 1000);
   logger.info('Radar reminder service started (every 15 minutes)');
 }
 

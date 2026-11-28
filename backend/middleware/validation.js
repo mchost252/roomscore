@@ -9,6 +9,24 @@ const cloudinaryUrl = Joi.string().custom((value, helpers) => {
   'string.cloudinaryUrl': '{{#label}} must be a secure Cloudinary URL'
 });
 
+// Reserved usernames that cannot be taken (Plan 1 §4)
+const RESERVED_USERNAMES = new Set([
+  'admin', 'krios', 'krios_ai', 'support', 'help', 'moderator', 'official',
+]);
+
+// Username format: 3-20 chars, lowercase letters, numbers, underscores only
+const USERNAME_REGEX = /^[a-z0-9_]{3,20}$/;
+
+const validateUsername = (username) => {
+  if (!USERNAME_REGEX.test(username)) {
+    throw new Error('Username must be 3-20 characters, lowercase letters, numbers, and underscores only');
+  }
+  if (RESERVED_USERNAMES.has(username)) {
+    throw new Error('This username is reserved');
+  }
+  return username;
+};
+
 // Validate request body against schema
 const validate = (schema) => {
   return (req, res, next) => {
@@ -38,8 +56,14 @@ const validate = (schema) => {
 // Auth schemas
 exports.registerSchema = Joi.object({
   email: Joi.string().email().required(),
-  password: Joi.string().min(6).required(),
-  username: Joi.string().min(3).max(30).required(),
+  password: Joi.string().min(6).max(72).required(),
+  displayName: Joi.string().trim().min(2).max(50).allow(''),
+  username: Joi.string().required().custom((value, helpers) => {
+    value = value.toLowerCase().trim();
+    validateUsername(value);
+    return value;
+  }),
+  inviterUsername: Joi.string().trim().lowercase().allow('', null),
   timezone: Joi.string().allow('', null) // Auto-detected from browser
 });
 
@@ -50,7 +74,13 @@ exports.loginSchema = Joi.object({
 });
 
 exports.updateProfileSchema = Joi.object({
-  username: Joi.string().min(3).max(30),
+  displayName: Joi.string().trim().min(2).max(50).allow(''),
+  username: Joi.string().custom((value, helpers) => {
+    if (!value || value.trim() === '') return value; // Allow skipping username update
+    value = value.toLowerCase().trim();
+    validateUsername(value);
+    return value;
+  }).optional(),
   avatar: cloudinaryUrl.allow(null, ''),
   coverImage: cloudinaryUrl.allow(null, ''),
   bio: Joi.string().max(500).allow(''),
@@ -130,7 +160,9 @@ exports.createTaskSchema = Joi.object({
   daysOfWeek: Joi.array().items(Joi.number().min(0).max(6)).allow(null), // For custom frequency
   dueDate: Joi.date().iso().allow('', null),
   deadline: Joi.date().iso().allow('', null),
-  hasThread: Joi.boolean() // Owner opt-in: social thread enabled
+  hasThread: Joi.boolean(), // Owner opt-in: social thread enabled
+  groupReminderTime: Joi.string().pattern(/^([01]\\d|2[0-3]):[0-5]\\d$/).allow('', null),
+  groupReminderTimezone: Joi.string().max(100).allow('', null)
 }).or('frequency', 'taskType'); // At least one of frequency or taskType must be present
 
 exports.updateTaskSchema = Joi.object({
@@ -144,7 +176,9 @@ exports.updateTaskSchema = Joi.object({
   dueDate: Joi.date().iso().allow('', null),
   deadline: Joi.date().iso().allow('', null),
   isActive: Joi.boolean(),
-  hasThread: Joi.boolean() // Owner opt-in: social thread enabled
+  hasThread: Joi.boolean(), // Owner opt-in: social thread enabled
+  groupReminderTime: Joi.string().pattern(/^([01]\\d|2[0-3]):[0-5]\\d$/).allow('', null),
+  groupReminderTimezone: Joi.string().max(100).allow('', null)
 });
 
 // Chat schema
@@ -152,22 +186,41 @@ exports.updateTaskSchema = Joi.object({
 // so text and media are each validated but only one of them is required.
 const messageBody = {
   message: Joi.string().max(2000).allow(''),
+  kind: Joi.string().valid('text', 'task', 'focus', 'thanks').default('text'),
+  payload: Joi.object().unknown(true).allow(null),
+  clientMessageId: Joi.string().trim().min(1).max(100),
   replyToId: Joi.string().allow(null, ''),
   replyToText: Joi.string().max(200).allow(null, ''),
   mediaUrl: cloudinaryUrl.allow(null, ''),
-  mediaType: Joi.string().valid('image', 'file'),
+  mediaType: Joi.string().valid('image', 'video', 'file', 'audio'),
   mediaName: Joi.string().max(255).allow(null, ''),
   mediaSize: Joi.number().integer().min(0),
   // Forwarding: the server copies the source body and media, so the client sends
   // only the source id. The forwarded flag itself is never client-supplied.
-  forwardId: Joi.string().allow(null, '')
+  forwardId: Joi.string().allow(null, ''),
+  // Habit share: streak card payload; `message` stays empty (demo sends '').
+  habitShare: Joi.object({
+    n: Joi.string().min(1).max(100).required(),
+    s: Joi.number().integer().min(0).max(100000),
+    days: Joi.array().items(Joi.number().integer().min(0).max(1)).length(7)
+  }).allow(null),
+  // Link preview: Open Graph card scraped on the client. Without this key the
+  // stripUnknown pass silently dropped it, so room link previews never saved.
+  linkPreview: Joi.object({
+    url: Joi.string().uri({ scheme: ['http', 'https'] }).max(2048).required(),
+    title: Joi.string().max(300).allow('', null),
+    description: Joi.string().max(1000).allow('', null),
+    image: Joi.string().max(2048).allow('', null)
+  }).allow(null)
 };
 
 const requireTextOrMedia = (value, helpers) => {
   const hasText = typeof value.message === 'string' && value.message.trim().length > 0;
   const hasMedia = typeof value.mediaUrl === 'string' && value.mediaUrl.length > 0;
   const isForward = typeof value.forwardId === 'string' && value.forwardId.length > 0;
-  if (!hasText && !hasMedia && !isForward) return helpers.error('any.required');
+  const isHabit = !!value.habitShare && typeof value.habitShare === 'object';
+  const isCard = value.kind && value.kind !== 'text' && value.payload && typeof value.payload === 'object';
+  if (!hasText && !hasMedia && !isForward && !isHabit && !isCard) return helpers.error('any.required');
   // The renderer branches on mediaType, so media can never arrive without it.
   if (hasMedia && !hasText && !value.mediaType) return helpers.error('any.invalid');
   return value;
@@ -180,7 +233,11 @@ exports.sendMessageSchema = Joi.object(messageBody)
     'any.invalid': 'mediaType is required when sending an attachment without text'
   });
 
-exports.sendDirectMessageSchema = Joi.object(messageBody)
+exports.sendDirectMessageSchema = Joi.object({
+  ...messageBody,
+  replyTo: Joi.string().allow(null, ''),
+  scheduledFor: Joi.date().iso().allow(null, ''),
+})
   .custom(requireTextOrMedia)
   .messages({
     'any.required': 'A message or an attachment is required',

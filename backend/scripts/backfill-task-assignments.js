@@ -59,8 +59,8 @@ async function main() {
 }
 
 main()
-  .catch(error => {
-    console.error('Backfill failed:', error);
+  .catch(() => {
+    console.error('Task assignment backfill failed');
     process.exitCode = 1;
   })
   .finally(() => prisma.$disconnect());

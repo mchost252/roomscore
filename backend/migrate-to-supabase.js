@@ -14,11 +14,13 @@
 const { PrismaClient } = require('@prisma/client');
 
 // Source database (Neon) - using correct URL from Railway (with c-2 region code)
-const NEON_URL = process.env.NEON_DATABASE_URL || 'postgresql://neondb_owner:npg_BFvkA4wcyEV5@ep-soft-mouse-ag784a9c-pooler.c-2.eu-central-1.aws.neon.tech/neondb?sslmode=require';
+const NEON_URL = process.env.NEON_DATABASE_URL;
+if (!NEON_URL) throw new Error('NEON_DATABASE_URL is required');
 
 // Target database (Supabase) - Using eu-west-1 pooler (session mode on port 5432)
 // Username format: postgres.projectref for pooler connections
-const SUPABASE_URL = process.env.SUPABASE_DATABASE_URL || 'postgresql://postgres.pewtaqiljwqzzvzcoscf:Bo37zap3BkeWhfom@aws-1-eu-west-1.pooler.supabase.com:5432/postgres';
+const SUPABASE_URL = process.env.SUPABASE_DATABASE_URL;
+if (!SUPABASE_URL) throw new Error('SUPABASE_DATABASE_URL is required');
 
 // Source database (Neon)
 const neonPrisma = new PrismaClient({
@@ -59,7 +61,7 @@ async function migrateData() {
         const count = await model.count();
         return count;
       } catch (error) {
-        console.log(`   ⚠️  ${name} table not found or error: ${error.message}`);
+        console.log('   Table count unavailable');
         return 0;
       }
     }
@@ -279,8 +281,8 @@ async function migrateData() {
     }
 
   } catch (error) {
-    console.error('❌ Migration failed:', error);
-    throw error;
+    console.error('Migration failed; inspect database connectivity and migration logs without printing connection details.');
+    throw new Error('Migration failed; see the sanitized diagnostic above.');
   } finally {
     await neonPrisma.$disconnect();
     await supabasePrisma.$disconnect();
@@ -293,7 +295,7 @@ migrateData()
     console.log('✅ Migration script completed');
     process.exit(0);
   })
-  .catch((error) => {
-    console.error('❌ Migration script failed:', error);
+  .catch(() => {
+    console.error('Migration script failed');
     process.exit(1);
   });

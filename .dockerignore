@@ -1,0 +1,16 @@
+**/node_modules
+**/.env
+**/.env.*
+!**/.env.example
+**/*.log
+**/coverage
+**/dist
+**/build
+.git
+.github
+mobile
+frontend
+ai-agent
+plans
+.sisyphus
+.kilo

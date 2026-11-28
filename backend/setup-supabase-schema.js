@@ -12,7 +12,11 @@ const { execSync } = require('child_process');
 
 // Supabase connection - Using eu-west-1 pooler (session mode on port 5432)
 // Username format: postgres.projectref for pooler connections
-const SUPABASE_URL = 'postgresql://postgres.pewtaqiljwqzzvzcoscf:Bo37zap3BkeWhfom@aws-1-eu-west-1.pooler.supabase.com:5432/postgres';
+const SUPABASE_URL = process.env.SUPABASE_DATABASE_URL;
+if (!SUPABASE_URL) {
+  console.error('SUPABASE_DATABASE_URL is required');
+  process.exit(1);
+}
 
 console.log('🔧 Setting up Supabase database schema...\n');
 
@@ -21,8 +25,8 @@ try {
   process.env.DATABASE_URL = SUPABASE_URL;
   process.env.DIRECT_DATABASE_URL = SUPABASE_URL;
 
-  console.log('📋 Database URL: Set ✅');
-  console.log('📋 Target: Supabase (db.pewtaqiljwqzzvzcoscf.supabase.co)\n');
+  console.log('Database URL configured');
+  console.log('Target database URL configured');
 
   console.log('🚀 Running Prisma db push to create schema...\n');
   
@@ -40,6 +44,6 @@ try {
   console.log('📋 Next step: Run the data migration script\n');
 
 } catch (error) {
-  console.error('❌ Schema setup failed:', error.message);
+  console.error('Schema setup failed; inspect sanitized Prisma diagnostics.');
   process.exit(1);
 }

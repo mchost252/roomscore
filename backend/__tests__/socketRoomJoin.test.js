@@ -4,7 +4,7 @@ jest.mock('../config/database', () => ({
     roomMember: { findFirst: jest.fn() },
     chatMessage: { findMany: jest.fn() },
     userBlock: { findFirst: jest.fn(), findMany: jest.fn() },
-    directMessage: { findMany: jest.fn(), updateMany: jest.fn() },
+    directMessage: { findFirst: jest.fn(), findMany: jest.fn(), updateMany: jest.fn() },
     friend: { findMany: jest.fn() },
   },
 }));
@@ -86,7 +86,7 @@ describe('socket room joins', () => {
 
     expect(joinedRooms.has('private-room')).toBe(false);
     expect(socket.emit).not.toHaveBeenCalledWith(
-      'room:online_users',
+      'room:online_count',
       expect.objectContaining({ roomId: 'private-room' }),
     );
   });
@@ -101,8 +101,8 @@ describe('socket room joins', () => {
 
     expect(joinedRooms.has('member-room')).toBe(true);
     expect(socket.emit).toHaveBeenCalledWith(
-      'room:online_users',
-      expect.objectContaining({ roomId: 'member-room', users: ['user-1'] }),
+      'room:online_count',
+      { roomId: 'member-room', count: 1 },
     );
   });
 
@@ -120,11 +120,11 @@ describe('socket room joins', () => {
     expect(socket.rooms.has('private-room')).toBe(false);
     expect(emitted).toContainEqual({
       room: 'private-room',
-      event: 'user:offline',
-      payload: { userId: socket.userId },
+      event: 'room:online_count',
+      payload: { roomId: 'private-room', count: 0 },
     });
     const callback = jest.fn();
-    await handlers.get('room:getOnlineUsers')('private-room', callback);
+    await handlers.get('room:getOnlineCount')('private-room', callback);
     expect(callback).toHaveBeenCalledWith({
       success: false,
       message: 'Room access denied',
@@ -150,12 +150,86 @@ describe('socket room joins', () => {
     expect(socket.to).toHaveBeenCalledWith('member-room');
   });
 
+  test('unifies room activity presence and stops the previous activity', async () => {
+    const { socket, handlers } = createSocket();
+    connectSocket(socket);
+    socket.rooms.add('member-room');
+    const broadcast = jest.fn();
+    socket.to.mockReturnValue({ emit: broadcast });
+
+    await handlers.get('chat:presence')({
+      scope: 'room',
+      conversationId: 'member-room',
+      activity: 'typing',
+      state: 'start',
+    });
+    await handlers.get('chat:presence')({
+      scope: 'room',
+      conversationId: 'member-room',
+      activity: 'file',
+      state: 'start',
+    });
+
+    expect(broadcast).toHaveBeenCalledWith('chat:presence', expect.objectContaining({
+      scope: 'room',
+      conversationId: 'member-room',
+      activity: 'typing',
+      state: 'stop',
+    }));
+    expect(broadcast).toHaveBeenCalledWith('chat:presence', expect.objectContaining({
+      scope: 'room',
+      conversationId: 'member-room',
+      activity: 'file',
+      state: 'start',
+    }));
+
+    await handlers.get('chat:presence')({
+      scope: 'room',
+      conversationId: 'member-room',
+      activity: 'file',
+      state: 'stop',
+    });
+  });
+
+  test('authorizes unified DM activity presence before broadcasting it', async () => {
+    prisma.friend.findMany.mockResolvedValue([
+      { fromUserId: 'user-1', status: 'accepted' },
+    ]);
+    prisma.userBlock.findFirst.mockResolvedValue(null);
+    const { socket, handlers } = createSocket();
+    connectSocket(socket);
+    const broadcast = jest.fn();
+    socket.to.mockReturnValue({ emit: broadcast });
+
+    await handlers.get('chat:presence')({
+      scope: 'dm',
+      conversationId: 'friend-1',
+      activity: 'recording',
+      state: 'start',
+    });
+
+    expect(socket.to).toHaveBeenCalledWith('user:friend-1');
+    expect(broadcast).toHaveBeenCalledWith('chat:presence', expect.objectContaining({
+      scope: 'dm',
+      conversationId: 'user-1',
+      activity: 'recording',
+      state: 'start',
+    }));
+
+    await handlers.get('chat:presence')({
+      scope: 'dm',
+      conversationId: 'friend-1',
+      activity: 'recording',
+      state: 'stop',
+    });
+  });
+
   test('denies room presence lookups unless the socket joined the room', async () => {
     const { socket, handlers } = createSocket();
     connectSocket(socket);
     const callback = jest.fn();
 
-    await handlers.get('room:getOnlineUsers')('private-room', callback);
+    await handlers.get('room:getOnlineCount')('private-room', callback);
 
     expect(prisma.room.findUnique).not.toHaveBeenCalled();
     expect(callback).toHaveBeenCalledWith({
@@ -172,7 +246,7 @@ describe('socket room joins', () => {
     socket.rooms.add('member-room');
     const callback = jest.fn();
 
-    await handlers.get('room:getOnlineUsers')('member-room', callback);
+    await handlers.get('room:getOnlineCount')('member-room', callback);
 
     expect(prisma.roomMember.findFirst).toHaveBeenCalledWith({
       where: { roomId: 'member-room', userId: 'user-1', status: 'active' },
@@ -181,8 +255,27 @@ describe('socket room joins', () => {
     expect(callback).toHaveBeenCalledWith({
       success: true,
       roomId: 'member-room',
-      users: ['user-1'],
+      count: 1,
     });
+  });
+
+  test('room presence only broadcasts counts through active and away transitions', async () => {
+    prisma.room.findUnique.mockResolvedValue({ ownerId: 'owner-1' });
+    prisma.roomMember.findFirst.mockResolvedValue({ id: 'membership-1' });
+    const { socket, handlers } = createSocket('presence-user');
+    const { emitted } = connectSocket(socket);
+
+    await handlers.get('room:join')('presence-room');
+    handlers.get('presence:away')();
+    handlers.get('presence:active')();
+
+    const roomPresenceEvents = emitted.filter((event) => event.room === 'presence-room');
+    expect(roomPresenceEvents.map(({ event, payload }) => ({ event, payload }))).toEqual([
+      { event: 'room:online_count', payload: { roomId: 'presence-room', count: 1 } },
+      { event: 'room:online_count', payload: { roomId: 'presence-room', count: 0 } },
+      { event: 'room:online_count', payload: { roomId: 'presence-room', count: 1 } },
+    ]);
+    expect(roomPresenceEvents.every(({ payload }) => !('users' in payload) && !('userId' in payload))).toBe(true);
   });
 
   test('does not broadcast message acknowledgements outside a joined room', async () => {
@@ -199,6 +292,31 @@ describe('socket room joins', () => {
 
     expect(prisma.room.findUnique).not.toHaveBeenCalled();
     expect(broadcast).not.toHaveBeenCalled();
+  });
+
+  test('delivery acknowledgements include the client message ID for pending local rows', async () => {
+    prisma.directMessage.findFirst.mockResolvedValue({
+      id: 'server-message-1',
+      fromUserId: 'sender-1',
+      clientMessageId: 'client-message-1',
+      status: 'sent',
+      read: false,
+    });
+    prisma.userBlock.findFirst.mockResolvedValue(null);
+    prisma.directMessage.updateMany.mockResolvedValue({ count: 1 });
+    const { socket, handlers } = createSocket('recipient-1');
+    const { emitted } = connectSocket(socket);
+
+    await handlers.get('message:ack')({ messageId: 'server-message-1' });
+
+    expect(emitted).toContainEqual(expect.objectContaining({
+      room: 'user:sender-1',
+      event: 'dm:delivered',
+      payload: expect.objectContaining({
+        messageIds: ['server-message-1'],
+        clientMessageIds: ['client-message-1'],
+      }),
+    }));
   });
 
   test('does not acknowledge room messages after membership has been revoked', async () => {
@@ -252,7 +370,10 @@ describe('socket room joins', () => {
 
   test('persists DM delivery only for messages addressed to the authenticated recipient', async () => {
     prisma.userBlock.findFirst.mockResolvedValue(null);
-    prisma.directMessage.findMany.mockResolvedValue([{ id: 'message-1' }]);
+    prisma.directMessage.findMany.mockResolvedValue([{
+      id: 'message-1',
+      clientMessageId: 'client-message-1',
+    }]);
     prisma.directMessage.updateMany.mockResolvedValue({ count: 1 });
     const { socket, handlers } = createSocket();
     connectSocket(socket);
@@ -270,9 +391,10 @@ describe('socket room joins', () => {
         fromUserId: 'sender-1',
         toUserId: 'user-1',
         read: false,
+        status: { in: ['sending', 'sent'] },
         deliveredAt: null,
       },
-      select: { id: true },
+      select: { id: true, clientMessageId: true },
     });
     expect(prisma.directMessage.updateMany).toHaveBeenCalledWith({
       where: {
@@ -280,14 +402,16 @@ describe('socket room joins', () => {
         fromUserId: 'sender-1',
         toUserId: 'user-1',
         read: false,
+        status: { in: ['sending', 'sent'] },
         deliveredAt: null,
       },
-      data: { deliveredAt: expect.any(Date) },
+      data: { status: 'delivered', deliveredAt: expect.any(Date) },
     });
     expect(broadcast).toHaveBeenCalledWith(
       'dm:delivered',
       expect.objectContaining({
         messageIds: ['message-1'],
+        clientMessageIds: ['client-message-1'],
         deliveredAt: expect.any(String),
       }),
     );
@@ -307,8 +431,13 @@ describe('socket room joins', () => {
     await handlers.get('dm:read')({ senderId: 'sender-1', messageIds: ['unknown-message'] });
 
     expect(prisma.directMessage.updateMany).toHaveBeenCalledWith({
-      where: { fromUserId: 'sender-1', toUserId: 'user-1', read: false },
-      data: { read: true },
+      where: {
+        fromUserId: 'sender-1',
+        toUserId: 'user-1',
+        read: false,
+        status: { in: ['sending', 'sent', 'delivered'] },
+      },
+      data: { status: 'seen', read: true },
     });
     expect(broadcast).not.toHaveBeenCalled();
   });
@@ -344,6 +473,34 @@ describe('socket room joins', () => {
 
     expect(prisma.directMessage.updateMany).not.toHaveBeenCalled();
     expect(broadcast).not.toHaveBeenCalled();
+  });
+
+  test('delta sync hides scheduled and failed messages from recipients', async () => {
+    prisma.directMessage.findMany.mockResolvedValue([]);
+    const { socket, handlers } = createSocket();
+    connectSocket(socket);
+
+    await handlers.get('sync:request')({ since: '2026-01-01T00:00:00.000Z' });
+
+    expect(prisma.directMessage.findMany).toHaveBeenCalledWith(expect.objectContaining({
+      where: expect.objectContaining({
+        AND: expect.arrayContaining([
+          {
+            OR: [
+              { fromUserId: 'user-1' },
+              {
+                toUserId: 'user-1',
+                status: { notIn: ['scheduled', 'failed'] },
+              },
+            ],
+          },
+        ]),
+      }),
+    }));
+    expect(socket.emit).toHaveBeenCalledWith('sync:delta', expect.objectContaining({
+      messages: [],
+      hasMore: false,
+    }));
   });
 
   test('does not return status or subscribe to an unrelated user', async () => {
@@ -433,6 +590,35 @@ describe('socket room joins', () => {
       });
     },
   );
+
+  test('immediately prunes DM presence subscriptions in both directions', async () => {
+    prisma.friend.findMany.mockResolvedValue([
+      { fromUserId: 'presence-prune-a', toUserId: 'presence-prune-b', status: 'accepted' },
+    ]);
+    prisma.userBlock.findFirst.mockResolvedValue(null);
+
+    const userA = createSocket('presence-prune-a');
+    const { io, emitted } = connectSocket(userA.socket);
+    const userB = createSocket('presence-prune-b');
+    const onConnection = io.on.mock.calls.find(([event]) => event === 'connection')[1];
+    onConnection(userB.socket);
+
+    await userA.handlers.get('dm:subscribe')('presence-prune-b');
+    await userB.handlers.get('dm:subscribe')('presence-prune-a');
+
+    io.pruneDmSubscriptionsBetween('presence-prune-a', 'presence-prune-b');
+    const emittedBeforeDisconnect = emitted.length;
+
+    await userA.handlers.get('disconnect')();
+    await userB.handlers.get('disconnect')();
+
+    expect(emitted.slice(emittedBeforeDisconnect)).not.toContainEqual(
+      expect.objectContaining({
+        event: 'user:status',
+        payload: expect.objectContaining({ isOnline: false }),
+      }),
+    );
+  });
 
   test('rejects DM typing outside an allowed, unblocked conversation', async () => {
     prisma.friend.findMany.mockResolvedValue([]);

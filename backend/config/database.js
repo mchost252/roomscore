@@ -115,7 +115,7 @@ async function connectDatabase(retries = 3, delay = 2000) {
       
       return true;
     } catch (error) {
-      console.error(`❌ Database connection attempt ${attempt} failed:`, error.message);
+      console.error(`Database connection attempt ${attempt} failed`);
       
       // Skip retry for SQLite - it's a local file, errors are usually schema issues
       if (isSQLite) {
@@ -150,13 +150,13 @@ function startKeepAlive() {
         console.log(`💓 Database keep-alive ping: ${duration}ms (slow - possible cold start)`);
       }
     } catch (error) {
-      console.error('❌ Database keep-alive ping failed:', error.message);
+      console.error('Database keep-alive ping failed');
       // Try to reconnect
       try {
         await prisma.$connect();
         console.log('✅ Database reconnected after failed ping');
       } catch (reconnectError) {
-        console.error('❌ Database reconnect failed:', reconnectError.message);
+        console.error('Database reconnect failed');
       }
     }
   }, 2 * 60 * 1000); // 2 minutes (more aggressive)

@@ -300,7 +300,7 @@ router.get('/:roomId', protect, isRoomMember, async (req, res) => {
           }
         });
       } catch (err) {
-        logger.warn('Failed to save MVP history:', err.message);
+        logger.warn('Failed to save MVP history');
       }
     }
     

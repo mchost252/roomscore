@@ -80,8 +80,9 @@ describe('direct message read authorization', () => {
         fromUserId: 'friend-1',
         toUserId: 'reader-1',
         read: false,
+        status: { in: ['sending', 'sent', 'delivered'] },
       },
-      data: { read: true },
+      data: { read: true, status: 'seen' },
     });
   });
 
@@ -129,10 +130,53 @@ describe('direct message read authorization', () => {
         toUserId: 'reader-1',
         read: false,
         deliveredAt: null,
+        status: { in: ['sending', 'sent'] },
       },
-      data: { deliveredAt: expect.any(Date) },
+      data: { status: 'delivered', deliveredAt: expect.any(Date) },
     });
     expect(io.to).toHaveBeenCalledTimes(1);
     expect(io.to).toHaveBeenCalledWith('user:sender-1');
+  });
+
+  test('does not let explicit seen acknowledgements mutate scheduled or failed messages', async () => {
+    prisma.directMessage.findMany.mockResolvedValue([]);
+
+    const response = await request(createApp())
+      .put('/api/direct-messages/status')
+      .send({ messageIds: ['future-message', 'failed-message'] });
+
+    expect(response.status).toBe(200);
+    expect(response.body.seen).toBe(0);
+    expect(prisma.directMessage.findMany).toHaveBeenCalledWith({
+      where: {
+        id: { in: ['future-message', 'failed-message'] },
+        toUserId: 'reader-1',
+        status: { in: ['sending', 'sent', 'delivered'] },
+      },
+      select: { id: true, fromUserId: true, status: true },
+    });
+    expect(prisma.directMessage.updateMany).not.toHaveBeenCalled();
+  });
+
+  test('hides scheduled and failed messages from recipients while retaining sender history', async () => {
+    prisma.friend.findFirst.mockResolvedValue({ id: 'friendship-1', status: 'accepted' });
+    prisma.directMessage.findMany.mockResolvedValue([]);
+
+    const response = await request(createApp())
+      .get('/api/direct-messages/friend-1');
+
+    expect(response.status).toBe(200);
+    expect(prisma.directMessage.findMany).toHaveBeenCalledWith(expect.objectContaining({
+      where: expect.objectContaining({
+        AND: expect.arrayContaining([
+          {
+            OR: [
+              { status: { notIn: ['scheduled', 'failed'] } },
+              { fromUserId: 'reader-1' },
+            ],
+          },
+        ]),
+      }),
+    }));
   });
 });

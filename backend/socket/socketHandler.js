@@ -1,5 +1,6 @@
 const jwt = require('jsonwebtoken');
 const { prisma } = require('../config/database');
+const { isRoomRecordExpired } = require('../utils/roomRetention');
 const logger = require('../utils/logger');
 const NotificationService = require('../services/notificationService');
 const PushNotificationService = require('../services/pushNotificationService');
@@ -18,6 +19,18 @@ function parseReactions(value) {
 
 // Track online users: Map<userId, Set<socketId>>
 const onlineUsers = new Map();
+
+const ACTIVITY_PRESENCE_TTL_MS = 5000;
+const activityPresence = new Map();
+
+setInterval(() => {
+  const now = Date.now();
+  for (const [key, entry] of activityPresence) {
+    if (entry.expiresAt > now) continue;
+    activityPresence.delete(key);
+    entry.emit('stop');
+  }
+}, 1000).unref();
 
 // Track room presence: Map<roomId, Map<userId, Set<socketId>>>
 // This avoids querying database for online status
@@ -70,15 +83,19 @@ async function notifyPresenceSubscribers(userId, isOnline, io) {
     }
     if (subscribers.size === 0) dmPresenceSubscriptions.delete(userId);
   } catch (error) {
-    logger.warn('Presence subscriber authorization failed:', error.message);
+    logger.warn('Presence subscriber authorization failed');
   }
 }
 
 module.exports = (io) => {
-  // Helper to get users in a specific room (no DB query!)
-  const getRoomOnlineUsers = (roomId) => {
-    const users = roomPresence.get(roomId);
-    return users ? Array.from(users.keys()) : [];
+  io.isUserOnline = (userId) => onlineUsers.has(userId);
+
+  const getRoomOnlineCount = roomId => roomPresence.get(roomId)?.size || 0;
+  const emitRoomOnlineCount = (roomId) => {
+    io.to(roomId).emit('room:online_count', {
+      roomId,
+      count: getRoomOnlineCount(roomId),
+    });
   };
 
   io.revokeRoomAccess = async (roomId, userId) => {
@@ -86,7 +103,7 @@ module.exports = (io) => {
     const users = roomPresence.get(roomId);
     if (!users?.delete(userId)) return;
     if (users.size === 0) roomPresence.delete(roomId);
-    io.to(roomId).emit('user:offline', { userId });
+    emitRoomOnlineCount(roomId);
   };
 
   // Best-effort prune of DM presence subscriptions between two users. Routes
@@ -94,20 +111,15 @@ module.exports = (io) => {
   // stale subscriptions are removed immediately rather than waiting until the
   // next presence emission which re-checks visibility.
   io.pruneDmSubscriptionsBetween = (userA, userB) => {
-    try {
-      const subsA = dmPresenceSubscriptions.get(userA);
-      if (subsA) {
-        subsA.delete(userB);
-        if (subsA.size === 0) dmPresenceSubscriptions.delete(userA);
-      }
-      const subsB = dmPresenceSubscriptions.get(userB);
-      if (subsB) {
-        subsB.delete(userA);
-        if (subsB.size === 0) dmPresenceSubscriptions.delete(userB);
-      }
-    } catch (err) {
-      // Best-effort: do not throw from relationship-change routes
-      logger.warn('pruneDmSubscriptionsBetween failed', err.message);
+    const subsA = dmPresenceSubscriptions.get(userA);
+    if (subsA) {
+      subsA.delete(userB);
+      if (subsA.size === 0) dmPresenceSubscriptions.delete(userA);
+    }
+    const subsB = dmPresenceSubscriptions.get(userB);
+    if (subsB) {
+      subsB.delete(userA);
+      if (subsB.size === 0) dmPresenceSubscriptions.delete(userB);
     }
   };
 
@@ -142,6 +154,14 @@ module.exports = (io) => {
     if (users.size === 0) roomPresence.delete(roomId);
     return true;
   };
+  const addRoomSocket = (roomId, socket) => {
+    if (!roomPresence.has(roomId)) roomPresence.set(roomId, new Map());
+    const users = roomPresence.get(roomId);
+    const wasOffline = !users.has(socket.userId);
+    if (wasOffline) users.set(socket.userId, new Set());
+    users.get(socket.userId).add(socket.id);
+    return wasOffline;
+  };
 
   // Authentication middleware for socket connections
   io.use(async (socket, next) => {
@@ -159,9 +179,9 @@ module.exports = (io) => {
       } catch (jwtError) {
         // Only log token expiration as debug to avoid log spam, as clients will auto-refresh
         if (jwtError.name === 'TokenExpiredError') {
-          logger.debug(`Socket JWT expired for a connection attempt. Client should refresh.`);
+          logger.debug('Socket JWT expired for a connection attempt');
         } else {
-          logger.warn(`Socket JWT verification failed: ${jwtError.message}`);
+          logger.warn('Socket JWT verification failed');
         }
         return next(new Error('Authentication error'));
       }
@@ -183,7 +203,7 @@ module.exports = (io) => {
           
           if (retries > 1) {
             // User not found yet - might be database sync delay
-            logger.info(`User ${decoded.id} not found, retrying... (${retries - 1} attempts left)`);
+            logger.info(`Socket user lookup returned no result; retrying (${retries - 1} attempts left)`);
             await new Promise(resolve => setTimeout(resolve, delay));
             delay = Math.min(delay * 1.5, 2000); // Cap at 2 seconds
             retries--;
@@ -191,7 +211,7 @@ module.exports = (io) => {
             break; // Last retry, exit loop
           }
         } catch (dbError) {
-          logger.error('Database error during socket auth:', dbError.message);
+          logger.error('Database error during socket authentication');
           if (retries > 1) {
             await new Promise(resolve => setTimeout(resolve, delay));
             delay = Math.min(delay * 1.5, 2000);
@@ -203,14 +223,14 @@ module.exports = (io) => {
       }
 
       if (!user) {
-        logger.warn(`Socket auth failed: User ${decoded.id} not found after retries`);
+        logger.warn('Socket authentication failed: user lookup returned no result');
         return next(new Error('User not found or inactive'));
       }
       
       // NOTE: Prisma User model does not include `isActive`.
       // Treat users as active unless an explicit `isActive === false` field exists.
       if (user.isActive === false) {
-        logger.warn(`Socket auth failed: User ${decoded.id} is inactive`);
+        logger.warn('Socket authentication failed: inactive user');
         return next(new Error('User not found or inactive'));
       }
 
@@ -219,13 +239,14 @@ module.exports = (io) => {
       socket.avatar = user.avatar || null;
       next();
     } catch (error) {
-      logger.error('Socket auth error:', error);
+      logger.error('Socket authentication failed unexpectedly');
       next(new Error('Authentication error'));
     }
   });
 
   io.on('connection', (socket) => {
-    logger.info(`User connected: ${socket.username} (${socket.userId})`);
+    logger.info('Socket user connected');
+    socket.data = socket.data || {};
 
     // Track online status
     if (!onlineUsers.has(socket.userId)) {
@@ -242,13 +263,13 @@ module.exports = (io) => {
     // Presence is visible only for accepted, unblocked friends.
     getVisibleOnlineUserIds(socket.userId)
       .then((userIds) => socket.emit('users:online', userIds))
-      .catch((error) => logger.warn('Online friends lookup failed:', error.message));
+      .catch(() => logger.warn('Online friends lookup failed'));
 
     // Handle explicit request for online users (useful for reconnection)
     socket.on('users:getOnline', () => {
       getVisibleOnlineUserIds(socket.userId)
         .then((userIds) => socket.emit('users:online', userIds))
-        .catch((error) => logger.warn('Online friends refresh failed:', error.message));
+        .catch(() => logger.warn('Online friends refresh failed'));
     });
 
     const getDirectPeerState = async (peerId) => {
@@ -277,6 +298,117 @@ module.exports = (io) => {
       return friendships;
     };
 
+    const activityKey = (scope, conversationId) => `${socket.userId}:${scope}:${conversationId}`;
+    const emitActivityPresence = (entry, state) => {
+      const isActive = state !== 'stop';
+      const data = {
+        scope: entry.scope,
+        conversationId: entry.scope === 'dm' ? socket.userId : entry.conversationId,
+        userId: socket.userId,
+        username: socket.username,
+        avatar: socket.avatar,
+        activity: entry.activity,
+        state,
+        expiresAt: isActive ? entry.expiresAt : Date.now(),
+      };
+      const target = entry.scope === 'dm'
+        ? socket.to(`user:${entry.conversationId}`)
+        : socket.to(entry.conversationId);
+      target.emit('chat:presence', data);
+
+      // Web and older mobile clients still consume the existing event names.
+      if (entry.scope === 'dm' && entry.activity === 'typing') {
+        target.emit('dm:typing', {
+          userId: socket.userId,
+          username: socket.username,
+          avatar: socket.avatar,
+          isTyping: isActive,
+        });
+      } else if (entry.scope === 'dm' && entry.activity === 'recording') {
+        target.emit('dm:recording', {
+          userId: socket.userId,
+          username: socket.username,
+          avatar: socket.avatar,
+          isRecording: isActive,
+        });
+      } else if (entry.scope === 'room' && entry.activity === 'typing') {
+        target.emit('chat:typing', {
+          roomId: entry.conversationId,
+          userId: socket.userId,
+          username: socket.username,
+          avatar: socket.avatar,
+          isTyping: isActive,
+        });
+      } else if (entry.scope === 'room' && entry.activity === 'recording') {
+        target.emit('chat:recording', {
+          roomId: entry.conversationId,
+          userId: socket.userId,
+          username: socket.username,
+          avatar: socket.avatar,
+          isRecording: isActive,
+        });
+      }
+    };
+    const stopActivityPresence = (scope, conversationId, activity) => {
+      const key = activityKey(scope, conversationId);
+      const existing = activityPresence.get(key);
+      if (!existing || (activity && existing.activity !== activity)) return;
+      activityPresence.delete(key);
+      emitActivityPresence(existing, 'stop');
+    };
+    const stopAllActivityPresence = () => {
+      for (const [key, entry] of activityPresence) {
+        if (entry.socketId !== socket.id) continue;
+        activityPresence.delete(key);
+        emitActivityPresence(entry, 'stop');
+      }
+    };
+
+    socket.on('chat:presence', async ({ scope, conversationId, activity, state } = {}) => {
+      if (
+        !['dm', 'room'].includes(scope)
+        || typeof conversationId !== 'string'
+        || !conversationId
+        || !['typing', 'recording', 'file'].includes(activity)
+        || !['start', 'heartbeat', 'stop'].includes(state)
+      ) return;
+
+      const key = activityKey(scope, conversationId);
+      const existing = activityPresence.get(key);
+      if (state === 'stop') {
+        stopActivityPresence(scope, conversationId, activity);
+        return;
+      }
+      if (state === 'heartbeat' && existing?.activity === activity) {
+        existing.expiresAt = Date.now() + ACTIVITY_PRESENCE_TTL_MS;
+        emitActivityPresence(existing, 'heartbeat');
+        return;
+      }
+
+      if (scope === 'room') {
+        if (!socket.rooms.has(conversationId)) return;
+      } else {
+        const friendships = await getDirectPeerState(conversationId);
+        const canMessage = friendships?.some((friendship) =>
+          friendship.status === 'accepted'
+          || (friendship.status === 'pending' && friendship.fromUserId === socket.userId),
+        );
+        if (!canMessage) return;
+      }
+
+      if (existing) stopActivityPresence(scope, conversationId);
+      const entry = {
+        socketId: socket.id,
+        scope,
+        conversationId,
+        activity,
+        expiresAt: Date.now() + ACTIVITY_PRESENCE_TTL_MS,
+        emit: (nextState) => emitActivityPresence(entry, nextState),
+      };
+      activityPresence.set(key, entry);
+      emitActivityPresence(entry, 'start');
+    });
+
     // Handle request for a friend's online status without exposing arbitrary IDs.
     socket.on('user:checkStatus', async (userId) => {
       try {
@@ -284,7 +416,7 @@ module.exports = (io) => {
         if (!friendships?.some((friendship) => friendship.status === 'accepted')) return;
         socket.emit('user:status', { userId, isOnline: onlineUsers.has(userId) });
       } catch (error) {
-        logger.warn('Friend status lookup failed:', error.message);
+        logger.warn('Friend status lookup failed');
       }
     });
 
@@ -303,7 +435,7 @@ module.exports = (io) => {
         const isOnline = onlineUsers.has(targetUserId);
         socket.emit('user:status', { userId: targetUserId, isOnline });
       } catch (error) {
-        logger.warn('Friend presence subscription failed:', error.message);
+        logger.warn('Friend presence subscription failed');
       }
     });
 
@@ -320,29 +452,29 @@ module.exports = (io) => {
     const joinRoom = async (roomId) => {
       if (typeof roomId !== 'string' || !roomId) return;
       try {
-        const room = await prisma.room.findUnique({ where: { id: roomId }, select: { ownerId: true } });
+        const room = await prisma.room.findUnique({
+          where: { id: roomId },
+          select: { ownerId: true, chatRetentionDays: true },
+        });
         const membership = await prisma.roomMember.findFirst({
           where: { roomId, userId: socket.userId, status: 'active' },
           select: { id: true },
         });
         if (!room || (room.ownerId !== socket.userId && !membership)) return;
         socket.join(roomId);
-        logger.info(`User ${socket.username} joined room: ${roomId}`);
-        if (!roomPresence.has(roomId)) roomPresence.set(roomId, new Map());
-        const roomUsers = roomPresence.get(roomId);
-        const wasOnline = roomUsers.has(socket.userId);
-        if (!wasOnline) roomUsers.set(socket.userId, new Set());
-        roomUsers.get(socket.userId).add(socket.id);
-        const roomOnlineUsers = getRoomOnlineUsers(roomId);
-        socket.emit('room:online_users', { roomId, users: roomOnlineUsers });
-        if (!wasOnline) {
-          socket.to(roomId).emit('user:online', {
-            userId: socket.userId,
-            username: socket.username
-          });
+        if (!socket.data.joinedRoomIds) socket.data.joinedRoomIds = new Set();
+        socket.data.joinedRoomIds.add(roomId);
+        logger.info('Authorized socket joined a room');
+        if (!socket.data.presenceAway) {
+          const wasOffline = addRoomSocket(roomId, socket);
+          if (wasOffline) emitRoomOnlineCount(roomId);
         }
+        socket.emit('room:online_count', {
+          roomId,
+          count: getRoomOnlineCount(roomId),
+        });
       } catch (error) {
-        logger.warn('Room join failed:', error.message);
+        logger.warn('Room join authorization failed');
       }
     };
     socket.on('join_room', joinRoom);
@@ -351,20 +483,14 @@ module.exports = (io) => {
     // Leave room
     socket.on('room:leave', (roomId) => {
       socket.leave(roomId);
-      logger.info(`User ${socket.username} left room: ${roomId}`);
+      logger.info('Socket left a room');
       
       // Keep the user online in this room while another device remains joined.
-      if (removeRoomSocket(roomId, socket)) {
-        socket.to(roomId).emit('user:offline', {
-          userId: socket.userId,
-          username: socket.username
-        });
-      }
+      if (socket.data.joinedRoomIds) socket.data.joinedRoomIds.delete(roomId);
+      if (removeRoomSocket(roomId, socket)) emitRoomOnlineCount(roomId);
     });
 
-    // Presence is room-scoped data. Require both a current membership and an
-    // authenticated room-channel subscription before returning it.
-    socket.on('room:getOnlineUsers', async (roomId, callback) => {
+    socket.on('room:getOnlineCount', async (roomId, callback) => {
       if (typeof roomId !== 'string' || !roomId || !socket.rooms.has(roomId)) {
         if (typeof callback === 'function') callback({ success: false, message: 'Room access denied' });
         return;
@@ -382,14 +508,14 @@ module.exports = (io) => {
           return;
         }
 
-        const users = getRoomOnlineUsers(roomId);
+        const count = getRoomOnlineCount(roomId);
         if (typeof callback === 'function') {
-          callback({ success: true, roomId, users });
+          callback({ success: true, roomId, count });
         } else {
-          socket.emit('room:online_users', { roomId, users });
+          socket.emit('room:online_count', { roomId, count });
         }
       } catch (error) {
-        logger.warn('Room presence lookup failed:', error.message);
+        logger.warn('Room presence lookup failed');
         if (typeof callback === 'function') {
           callback({ success: false, message: 'Could not load room presence' });
         }
@@ -401,10 +527,23 @@ module.exports = (io) => {
       const { roomId, isTyping } = payload || {};
       if (typeof roomId !== 'string' || !roomId || typeof isTyping !== 'boolean' || !socket.rooms.has(roomId)) return;
       socket.to(roomId).emit('chat:typing', {
+        roomId,
         userId: socket.userId,
         username: socket.username,
         avatar: socket.avatar,
         isTyping
+      });
+    });
+
+    socket.on('chat:recording', (payload) => {
+      const { roomId, isRecording } = payload || {};
+      if (typeof roomId !== 'string' || !roomId || typeof isRecording !== 'boolean' || !socket.rooms.has(roomId)) return;
+      socket.to(roomId).emit('chat:recording', {
+        roomId,
+        userId: socket.userId,
+        username: socket.username,
+        avatar: socket.avatar,
+        isRecording,
       });
     });
 
@@ -414,14 +553,20 @@ module.exports = (io) => {
     socket.on('chat:reaction', ({ roomId, messageId, emoji, action }) => {
       if (!roomId || !messageId || !emoji || !['add', 'remove'].includes(action) || !socket.rooms.has(roomId)) return;
       (async () => {
-        const room = await prisma.room.findUnique({ where: { id: roomId }, select: { ownerId: true } });
+        const room = await prisma.room.findUnique({
+          where: { id: roomId },
+          select: { ownerId: true, chatRetentionDays: true },
+        });
         const membership = await prisma.roomMember.findFirst({
           where: { roomId, userId: socket.userId, status: 'active' },
           select: { id: true },
         });
         if (!room || (room.ownerId !== socket.userId && !membership)) return;
-        const message = await prisma.chatMessage.findFirst({ where: { id: messageId, roomId }, select: { reactions: true, userId: true } });
-        if (!message) return;
+        const message = await prisma.chatMessage.findFirst({
+          where: { id: messageId, roomId },
+          select: { reactions: true, userId: true, expiresAt: true, createdAt: true },
+        });
+        if (!message || isRoomRecordExpired(message, room.chatRetentionDays)) return;
         const reactions = parseReactions(message.reactions);
         const previous = reactions.find((item) => item.userId === socket.userId);
         const next = action === 'remove'
@@ -458,7 +603,7 @@ module.exports = (io) => {
             roomId,
             messageId,
             actorId: socket.userId,
-          }).catch(error => logger.warn('Reaction push failed:', error.message));
+          }).catch(() => logger.warn('Reaction push failed'));
         }
         if (previous) {
           socket.to(roomId).emit('chat:reaction', {
@@ -470,7 +615,7 @@ module.exports = (io) => {
             roomId, messageId, emoji, action: 'add', userId: socket.userId,
           });
         }
-      })().catch((error) => logger.error('[chat:reaction] persistence failed:', error.message));
+      })().catch(() => logger.error('[chat:reaction] persistence failed'));
     });
 
     // Direct-message typing is limited to allowed conversations and valid state.
@@ -491,7 +636,27 @@ module.exports = (io) => {
           isTyping
         });
       } catch (error) {
-        logger.warn('Direct-message typing authorization failed:', error.message);
+        logger.warn('Direct-message typing authorization failed');
+      }
+    });
+
+    socket.on('dm:recording', async ({ recipientId, isRecording } = {}) => {
+      if (typeof isRecording !== 'boolean') return;
+      try {
+        const friendships = await getDirectPeerState(recipientId);
+        const canMessage = friendships?.some((friendship) =>
+          friendship.status === 'accepted' ||
+          (friendship.status === 'pending' && friendship.fromUserId === socket.userId),
+        );
+        if (!canMessage) return;
+        socket.to(`user:${recipientId}`).emit('dm:recording', {
+          userId: socket.userId,
+          username: socket.username,
+          avatar: socket.avatar,
+          isRecording,
+        });
+      } catch {
+        logger.warn('Direct-message recording authorization failed');
       }
     });
 
@@ -550,7 +715,7 @@ module.exports = (io) => {
           friendId: socket.userId,
           messageId,
           actorId: socket.userId,
-        }).catch(error => logger.warn('Reaction push failed:', error.message));
+        }).catch(() => logger.warn('Reaction push failed'));
       }
       if (previous) {
         socket.to(`user:${conversationUserId}`).emit('dm:reaction', {
@@ -578,9 +743,10 @@ module.exports = (io) => {
           where: {
             fromUserId: senderId,
             toUserId: socket.userId,
-            read: false
+            read: false,
+            status: { in: ['sending', 'sent', 'delivered'] },
           },
-          data: { read: true }
+          data: { status: 'seen', read: true }
         });
         if (result.count === 0) return;
 
@@ -589,7 +755,7 @@ module.exports = (io) => {
           readAt: new Date().toISOString()
         });
       } catch (error) {
-        logger.error('[dm:read] DB persist failed:', error.message);
+        logger.error('[dm:read] database persistence failed');
       }
     });
 
@@ -624,9 +790,10 @@ module.exports = (io) => {
             fromUserId: senderId,
             toUserId: socket.userId,
             read: false,
+            status: { in: ['sending', 'sent'] },
             deliveredAt: null,
           },
-          select: { id: true },
+          select: { id: true, clientMessageId: true },
         });
         if (messages.length === 0) return;
 
@@ -638,18 +805,152 @@ module.exports = (io) => {
             fromUserId: senderId,
             toUserId: socket.userId,
             read: false,
+            status: { in: ['sending', 'sent'] },
             deliveredAt: null,
           },
-          data: { deliveredAt },
+          data: { status: 'delivered', deliveredAt },
         });
         if (result.count === 0) return;
 
         socket.to(`user:${senderId}`).emit('dm:delivered', {
           messageIds: deliveredIds,
+          clientMessageIds: messages.map(message => message.clientMessageId).filter(Boolean),
           deliveredAt: deliveredAt.toISOString(),
         });
       } catch (error) {
-        logger.warn('Direct message delivery acknowledgement failed:', error.message);
+        logger.warn('Direct message delivery acknowledgement failed');
+      }
+    });
+
+    // Optional app heartbeat. Socket.IO transport heartbeat owns disconnect
+    // detection, so older clients that do not emit this remain online.
+    socket.on('ping', () => {
+      if (socket.data?.presenceAway) return;
+      const sockets = onlineUsers.get(socket.userId);
+      const wasOffline = !sockets?.size;
+      if (!sockets) onlineUsers.set(socket.userId, new Set());
+      onlineUsers.get(socket.userId).add(socket.id);
+      if (wasOffline) void notifyPresenceSubscribers(socket.userId, true, io);
+      for (const roomId of socket.data.joinedRoomIds || []) {
+        if (socket.rooms.has(roomId) && addRoomSocket(roomId, socket)) {
+          emitRoomOnlineCount(roomId);
+        }
+      }
+      socket.emit('pong');
+    });
+
+    socket.on('presence:away', () => {
+      stopAllActivityPresence();
+      socket.data.presenceAway = true;
+      const sockets = onlineUsers.get(socket.userId);
+      if (sockets) sockets.delete(socket.id);
+      if (sockets?.size === 0) {
+        onlineUsers.delete(socket.userId);
+        void notifyPresenceSubscribers(socket.userId, false, io);
+      }
+      for (const roomId of socket.data.joinedRoomIds || []) {
+        if (removeRoomSocket(roomId, socket)) emitRoomOnlineCount(roomId);
+      }
+    });
+
+    socket.on('presence:active', () => {
+      socket.data.presenceAway = false;
+      if (!onlineUsers.has(socket.userId)) onlineUsers.set(socket.userId, new Set());
+      const wasOffline = onlineUsers.get(socket.userId).size === 0;
+      onlineUsers.get(socket.userId).add(socket.id);
+      if (wasOffline) void notifyPresenceSubscribers(socket.userId, true, io);
+      for (const roomId of socket.data.joinedRoomIds || []) {
+        if (socket.rooms.has(roomId) && addRoomSocket(roomId, socket)) {
+          emitRoomOnlineCount(roomId);
+        }
+      }
+    });
+
+    // Sync messages in bounded pages so reconnects do not depend on a single
+    // unbounded response. `afterId` disambiguates messages with equal timestamps.
+    socket.on('sync:request', async ({ since, afterId } = {}) => {
+      try {
+        const userId = socket.userId;
+        const sinceDate = since ? new Date(since) : new Date(0);
+        if (Number.isNaN(sinceDate.getTime())) {
+          socket.emit('sync:error', { message: 'Invalid sync timestamp' });
+          return;
+        }
+
+        const blocks = await prisma.userBlock.findMany({
+          where: {
+            OR: [
+              { blockerId: userId },
+              { blockedId: userId },
+            ],
+          },
+          select: { blockerId: true, blockedId: true },
+        });
+        const blockedIds = blocks.map(block =>
+          block.blockerId === userId ? block.blockedId : block.blockerId,
+        );
+        const cursorCondition = afterId
+          ? {
+              OR: [
+                { createdAt: { gt: sinceDate } },
+                { createdAt: sinceDate, id: { gt: String(afterId) } },
+              ],
+            }
+          : { createdAt: { gte: sinceDate } };
+        const messages = await prisma.directMessage.findMany({
+          where: {
+            AND: [
+              cursorCondition,
+              {
+                OR: [
+                  { fromUserId: userId, toUserId: { notIn: blockedIds } },
+                  { toUserId: userId, fromUserId: { notIn: blockedIds } },
+                ],
+              },
+              {
+                OR: [
+                  { deletedFor: null },
+                  { NOT: { deletedFor: { contains: userId } } },
+                ],
+              },
+              {
+                OR: [
+                  { fromUserId: userId },
+                  {
+                    toUserId: userId,
+                    status: { notIn: ['scheduled', 'failed'] },
+                  },
+                ],
+              },
+            ],
+          },
+          include: {
+            fromUser: { select: { id: true, username: true } },
+            toUser: { select: { id: true, username: true } },
+          },
+          orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+          take: 101,
+        });
+
+        const page = messages.slice(0, 100).map(message => ({
+          ...message,
+          _id: message.id,
+          message: message.content,
+          sender: { ...message.fromUser, _id: message.fromUser.id },
+          recipient: { ...message.toUser, _id: message.toUser.id },
+          isRead: message.read,
+        }));
+        const lastMessage = page[page.length - 1];
+        socket.emit('sync:delta', {
+          messages: page,
+          hasMore: messages.length > 100,
+          since: lastMessage?.createdAt?.toISOString?.() || sinceDate.toISOString(),
+          afterId: lastMessage?.id || afterId || null,
+          syncedAt: new Date().toISOString(),
+        });
+      } catch (error) {
+        logger.warn('sync:request failed', { error: error?.message });
+        socket.emit('sync:error', { message: 'Unable to synchronize messages' });
       }
     });
 
@@ -685,20 +986,108 @@ module.exports = (io) => {
       return messages.filter((message) => message.userId !== socket.userId).map((message) => message.id);
     };
 
-    // Acknowledge only messages in a room the user currently belongs to.
+    // Direct-message delivery acknowledgements are authorized by recipient ID.
     socket.on('message:ack', async ({ messageId, roomId, status } = {}) => {
       try {
+        if (!roomId) {
+          if (typeof messageId !== 'string' || !messageId) return;
+          const message = await prisma.directMessage.findFirst({
+            where: { id: messageId, toUserId: socket.userId },
+            select: {
+              id: true,
+              fromUserId: true,
+              clientMessageId: true,
+              status: true,
+              read: true,
+            },
+          });
+          if (!message) return;
+          const blocked = await prisma.userBlock.findFirst({
+            where: {
+              OR: [
+                { blockerId: socket.userId, blockedId: message.fromUserId },
+                { blockerId: message.fromUserId, blockedId: socket.userId },
+              ],
+            },
+            select: { id: true },
+          });
+          if (blocked) return;
+          const result = await prisma.directMessage.updateMany({
+            where: {
+              id: message.id,
+              toUserId: socket.userId,
+              status: { in: ['sending', 'sent'] },
+              read: false,
+            },
+            data: { status: 'delivered', deliveredAt: new Date() },
+          });
+          if (result.count > 0) {
+            io.to(`user:${message.fromUserId}`).emit('dm:delivered', {
+              messageIds: [message.id],
+              clientMessageIds: message.clientMessageId ? [message.clientMessageId] : [],
+              by: socket.userId,
+              deliveredAt: new Date().toISOString(),
+            });
+          }
+          return;
+        }
+
         const authorizedMessageIds = await authorizeRoomAcknowledgement(roomId, [messageId], status);
         if (authorizedMessageIds.length !== 1) return;
 
-        logger.info(`[ACK] ${socket.username}: ${messageId} - ${status}`);
+        logger.info(`[ACK] Room message acknowledgement persisted (${status})`);
         socket.to(roomId).emit('message:status', {
           messageId,
           userId: socket.userId,
           status,
         });
       } catch (error) {
-        logger.warn('Room message acknowledgement failed:', error.message);
+        logger.warn('Room message acknowledgement failed');
+      }
+    });
+
+    socket.on('message:seen', async ({ chat_id: chatId, up_to_id: upToId } = {}) => {
+      try {
+        if (typeof chatId !== 'string' || !chatId || typeof upToId !== 'string' || !upToId) return;
+        const target = await prisma.directMessage.findFirst({
+          where: {
+            id: upToId,
+            fromUserId: chatId,
+            toUserId: socket.userId,
+            status: { in: ['sending', 'sent', 'delivered', 'seen'] },
+          },
+          select: { createdAt: true },
+        });
+        if (!target) return;
+
+        const blocked = await prisma.userBlock.findFirst({
+          where: {
+            OR: [
+              { blockerId: socket.userId, blockedId: chatId },
+              { blockerId: chatId, blockedId: socket.userId },
+            ],
+          },
+          select: { id: true },
+        });
+        if (blocked) return;
+
+        const result = await prisma.directMessage.updateMany({
+          where: {
+            fromUserId: chatId,
+            toUserId: socket.userId,
+            createdAt: { lte: target.createdAt },
+            status: { in: ['sending', 'sent', 'delivered'] },
+          },
+          data: { status: 'seen', read: true },
+        });
+        if (result.count > 0) {
+          io.to(`user:${chatId}`).emit('dm:read', {
+            readBy: socket.userId,
+            readAt: new Date().toISOString(),
+          });
+        }
+      } catch (error) {
+        logger.warn('Direct-message seen acknowledgement failed', { error: error?.message });
       }
     });
 
@@ -708,14 +1097,14 @@ module.exports = (io) => {
         const authorizedMessageIds = await authorizeRoomAcknowledgement(roomId, messageIds, status);
         if (authorizedMessageIds.length === 0) return;
 
-        logger.info(`[ACK] ${socket.username}: Batch ${authorizedMessageIds.length} messages - ${status}`);
+        logger.info(`[ACK] Batch of ${authorizedMessageIds.length} room messages (${status})`);
         socket.to(roomId).emit('message:batch_status', {
           messageIds: authorizedMessageIds,
           userId: socket.userId,
           status,
         });
       } catch (error) {
-        logger.warn('Room batch acknowledgement failed:', error.message);
+        logger.warn('Room batch acknowledgement failed');
       }
     });
 
@@ -732,7 +1121,7 @@ module.exports = (io) => {
         ]);
         if (!room || (room.ownerId !== socket.userId && !membership)) return;
 
-        logger.info(`[Sync] ${socket.username}: Room ${roomId} sync from ${lastReadMessageId || 'beginning'}`);
+        logger.info('[Sync] Authorized room sync acknowledged');
 
         // Send any missed messages since lastReadMessageId
         // Client should handle fetching from server
@@ -741,13 +1130,14 @@ module.exports = (io) => {
           acknowledgedAt: new Date().toISOString()
         });
       } catch (error) {
-        logger.warn('Room sync authorization failed:', error.message);
+        logger.warn('Room sync authorization failed');
       }
     });
 
     // Handle disconnect
     socket.on('disconnect', async () => {
-      logger.info(`User disconnected: ${socket.username} (${socket.userId})`);
+      logger.info('Socket user disconnected');
+      stopAllActivityPresence();
       
       // Remove socket from online tracking
       if (onlineUsers.has(socket.userId)) {
@@ -763,17 +1153,14 @@ module.exports = (io) => {
       // Remove this socket from room presence; another device may still be active.
       for (const roomId of roomPresence.keys()) {
         if (removeRoomSocket(roomId, socket)) {
-          io.to(roomId).emit('user:offline', {
-            userId: socket.userId,
-            username: socket.username
-          });
+          emitRoomOnlineCount(roomId);
         }
       }
     });
 
     // Error handling
     socket.on('error', (error) => {
-      logger.error(`Socket error for user ${socket.username}:`, error);
+      logger.error('Socket event processing failed');
     });
   });
 
