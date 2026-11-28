@@ -1,0 +1,29 @@
+{
+  "project_info": {
+    "project_number": "400810518478",
+    "project_id": "krios-49188",
+    "storage_bucket": "krios-49188.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:400810518478:android:b5d1450e2083dc782fed9f",
+        "android_client_info": {
+          "package_name": "com.krios.app"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyCo31t2eexysm5MJK8dD8VQKlVMs3EYtV0"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}
