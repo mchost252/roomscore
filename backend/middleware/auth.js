@@ -37,6 +37,7 @@ exports.protect = async (req, res, next) => {
         select: {
           id: true,
           email: true,
+          emailVerified: true,
           username: true,
           avatar: true,
            timezone: true,
@@ -51,10 +52,19 @@ exports.protect = async (req, res, next) => {
           xp: true,
           lastActive: true,
           createdAt: true,
-          updatedAt: true
+          updatedAt: true,
+          sessions: {
+            where: {
+              id: typeof decoded.sid === 'string' ? decoded.sid : '__none__',
+              revokedAt: null,
+              expiresAt: { gt: new Date() },
+            },
+            select: { id: true },
+            take: 1,
+          },
         }
       });
-      
+
       if (!user) {
         return res.status(401).json({
           success: false,
@@ -62,7 +72,19 @@ exports.protect = async (req, res, next) => {
         });
       }
 
+      // A token without a live session belongs to a revoked device (another
+      // device logged in) or predates session tracking. Force a fresh login.
+      if (!decoded.sid || !user.sessions || user.sessions.length === 0) {
+        return res.status(401).json({
+          success: false,
+          message: 'Session ended. Please sign in again.',
+          code: 'SESSION_REVOKED'
+        });
+      }
+
+      delete user.sessions;
       req.user = user;
+      req.sessionId = decoded.sid;
       next();
     } catch (error) {
       next(error);

@@ -2,6 +2,7 @@ import { createGroq } from '@ai-sdk/groq';
 import { generateObject } from 'ai';
 import { z } from 'zod';
 import dotenv from 'dotenv';
+import { verifyBearerToken } from '../auth.js';
 
 dotenv.config();
 
@@ -10,10 +11,21 @@ const groq = createGroq({
 });
 
 export const config = {
-  runtime: 'edge',
+  runtime: 'nodejs',
 };
 
 export default async function POST(req: Request) {
+  const auth = verifyBearerToken(
+    req.headers.get('authorization'),
+    process.env.AI_AGENT_JWT_SECRET,
+  );
+  if (!auth) {
+    return new Response(JSON.stringify({ success: false, message: 'Unauthorized' }), {
+      status: 401,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  }
+
   const { taskTitle, taskType, priority, clarifications, userProfile, notesContext, localContext, dueDate } = await req.json();
 
   const systemPrompt = `

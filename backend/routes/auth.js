@@ -5,8 +5,31 @@ const bcrypt = require('bcryptjs');
 const rateLimit = require('express-rate-limit');
 const { prisma } = require('../config/database');
 const { protect } = require('../middleware/auth');
-const { validate, registerSchema, loginSchema, updateProfileSchema } = require('../middleware/validation');
+const {
+  validate,
+  registerSchema,
+  loginSchema,
+  updateProfileSchema,
+  verifyEmailSchema,
+  resendVerificationSchema,
+} = require('../middleware/validation');
 const { sendTokenResponse, verifyRefreshToken, generateToken, generateRefreshToken } = require('../utils/jwt');
+const {
+  generateVerificationCode,
+  hashVerificationCode,
+  verifyCodeHash,
+  CODE_TTL_MS,
+  MAX_ATTEMPTS,
+  RESEND_COOLDOWN_MS,
+} = require('../utils/emailVerification');
+const emailService = require('../services/emailService');
+const {
+  clientMeta,
+  createSession,
+  revokeSession,
+  findActiveConflict,
+  revokeOtherSessions,
+} = require('../services/sessionService');
 const logger = require('../utils/logger');
 const cloudinaryService = require('../services/cloudinaryService');
 const { getStreakStatus } = require('../utils/streak');
@@ -32,10 +55,19 @@ const registrationRateLimit = rateLimit({
   message: { success: false, message: 'Too many registration attempts. Please try again later.' },
 });
 
+const verificationRateLimit = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 15,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { success: false, message: 'Too many verification attempts. Please try again later.' },
+});
+
 const authUserSelect = {
   id: true,
   email: true,
   password: true,
+  emailVerified: true,
   username: true,
   displayName: true,
   avatar: true,
@@ -66,6 +98,7 @@ const toPublicProfile = (user) => {
   return {
     id: user.id,
     email: user.email,
+    emailVerified: user.emailVerified ?? true,
     displayName: user.displayName || user.username,
     username: user.username,
     avatar: user.avatar,
@@ -203,9 +236,32 @@ router.post('/register', registrationRateLimit, validate(registerSchema), async 
       }
     }
 
-     await updateUserLocation(req, user.id, prisma);
-     logger.info('New user registered');
-    sendTokenResponse(user, 201, res);
+    await updateUserLocation(req, user.id, prisma);
+
+    const code = generateVerificationCode();
+    await prisma.user.update({
+      where: { id: user.id },
+      data: {
+        emailVerificationCodeHash: hashVerificationCode(code),
+        emailVerificationExpiresAt: new Date(Date.now() + CODE_TTL_MS),
+        emailVerificationSentAt: new Date(),
+        emailVerificationAttempts: 0,
+      },
+    });
+    const emailResult = await emailService.sendVerificationCode({
+      to: user.email,
+      username: user.username,
+      code,
+    });
+
+    logger.info('New user registered (verification pending)');
+    return res.status(201).json({
+      success: true,
+      requiresVerification: true,
+      email: user.email,
+      emailSent: emailResult.sent,
+      message: 'Check your email for a 6-digit verification code.',
+    });
   } catch (error) {
     next(error);
   }
@@ -254,6 +310,15 @@ router.post('/login', loginRateLimit, validate(loginSchema), async (req, res, ne
       });
     }
 
+    if (!user.emailVerified) {
+      return res.status(403).json({
+        success: false,
+        code: 'EMAIL_NOT_VERIFIED',
+        email: user.email,
+        message: 'Verify your email to continue.',
+      });
+    }
+
     // Update user's timezone on each login (in case they moved or use different device)
     if (timezone && timezone !== user.timezone) {
       user = await prisma.user.update({
@@ -264,9 +329,183 @@ router.post('/login', loginRateLimit, validate(loginSchema), async (req, res, ne
       logger.info('User timezone updated');
     }
 
-     await updateUserLocation(req, user.id, prisma);
-     logger.info('User logged in');
-    sendTokenResponse(user, 200, res);
+    const { deviceId, deviceName, platform, force } = req.body;
+    const normalizedDeviceId = deviceId ? String(deviceId).trim() : '';
+    const meta = clientMeta(req);
+
+    const conflict = await findActiveConflict(user.id, normalizedDeviceId);
+    if (conflict && !force) {
+      return res.status(409).json({
+        success: false,
+        code: 'SESSION_CONFLICT',
+        message: 'This account is already signed in on another device.',
+        session: {
+          deviceName: conflict.deviceName,
+          platform: conflict.platform,
+          lastSeenAt: conflict.lastSeenAt,
+        },
+      });
+    }
+
+    if (conflict && force) {
+      await revokeOtherSessions(user.id);
+      const io = req.app.get('io');
+      io?.to(`user:${user.id}`).emit('session:revoked', {
+        reason: 'signed_in_elsewhere',
+        exceptDeviceId: normalizedDeviceId,
+      });
+    }
+
+    // A fresh login on the same device replaces its previous session.
+    await prisma.session.updateMany({
+      where: {
+        userId: user.id,
+        deviceId: normalizedDeviceId || 'unknown-device',
+        revokedAt: null,
+      },
+      data: { revokedAt: new Date() },
+    });
+
+    const session = await createSession({
+      userId: user.id,
+      deviceId: normalizedDeviceId,
+      deviceName,
+      platform,
+      ip: meta.ip,
+      userAgent: meta.userAgent,
+    });
+
+    await updateUserLocation(req, user.id, prisma);
+    logger.info('User logged in');
+    sendTokenResponse(user, 200, res, session.id);
+  } catch (error) {
+    next(error);
+  }
+});
+
+// @route   POST /api/auth/verify-email
+// @desc    Verify a new account with the 6-digit code emailed at registration
+// @access  Public
+router.post('/verify-email', verificationRateLimit, validate(verifyEmailSchema), async (req, res, next) => {
+  try {
+    const { email, code, deviceId, deviceName, platform } = req.body;
+    const normalizedEmail = email.trim().toLowerCase();
+
+    const user = await prisma.user.findUnique({
+      where: { email: normalizedEmail },
+      select: {
+        ...authUserSelect,
+        emailVerificationCodeHash: true,
+        emailVerificationExpiresAt: true,
+        emailVerificationAttempts: true,
+      },
+    });
+
+    if (!user) {
+      return res.status(400).json({ success: false, code: 'INVALID_CODE', message: 'That code is not valid.' });
+    }
+
+    if (user.emailVerified) {
+      return res.json({ success: true, alreadyVerified: true, message: 'This email is already verified. You can sign in.' });
+    }
+
+    if (!user.emailVerificationCodeHash || !user.emailVerificationExpiresAt || user.emailVerificationExpiresAt < new Date()) {
+      return res.status(400).json({ success: false, code: 'CODE_EXPIRED', message: 'That code expired. Request a new one.' });
+    }
+
+    if ((user.emailVerificationAttempts || 0) >= MAX_ATTEMPTS) {
+      return res.status(429).json({ success: false, code: 'TOO_MANY_ATTEMPTS', message: 'Too many incorrect codes. Request a new one.' });
+    }
+
+    if (!verifyCodeHash(code, user.emailVerificationCodeHash)) {
+      await prisma.user.update({
+        where: { id: user.id },
+        data: { emailVerificationAttempts: { increment: 1 } },
+      });
+      return res.status(400).json({ success: false, code: 'INVALID_CODE', message: 'That code is not valid.' });
+    }
+
+    const verified = await prisma.user.update({
+      where: { id: user.id },
+      data: {
+        emailVerified: true,
+        emailVerificationCodeHash: null,
+        emailVerificationExpiresAt: null,
+        emailVerificationSentAt: null,
+        emailVerificationAttempts: 0,
+      },
+    });
+
+    const meta = clientMeta(req);
+    const normalizedDeviceId = deviceId ? String(deviceId).trim() : '';
+    await prisma.session.updateMany({
+      where: {
+        userId: user.id,
+        deviceId: normalizedDeviceId || 'unknown-device',
+        revokedAt: null,
+      },
+      data: { revokedAt: new Date() },
+    });
+    const session = await createSession({
+      userId: user.id,
+      deviceId: normalizedDeviceId,
+      deviceName,
+      platform,
+      ip: meta.ip,
+      userAgent: meta.userAgent,
+    });
+
+    logger.info('User email verified');
+    return sendTokenResponse(verified, 200, res, session.id);
+  } catch (error) {
+    next(error);
+  }
+});
+
+// @route   POST /api/auth/resend-verification
+// @desc    Send a fresh verification code
+// @access  Public
+router.post('/resend-verification', verificationRateLimit, validate(resendVerificationSchema), async (req, res, next) => {
+  try {
+    const normalizedEmail = req.body.email.trim().toLowerCase();
+    const user = await prisma.user.findUnique({
+      where: { email: normalizedEmail },
+      select: {
+        id: true,
+        email: true,
+        username: true,
+        emailVerified: true,
+        emailVerificationSentAt: true,
+      },
+    });
+
+    if (user && !user.emailVerified) {
+      if (user.emailVerificationSentAt && Date.now() - user.emailVerificationSentAt.getTime() < RESEND_COOLDOWN_MS) {
+        return res.status(429).json({
+          success: false,
+          code: 'RESEND_COOLDOWN',
+          retryAfter: Math.ceil((RESEND_COOLDOWN_MS - (Date.now() - user.emailVerificationSentAt.getTime())) / 1000),
+          message: 'Please wait a minute before requesting another code.',
+        });
+      }
+
+      const code = generateVerificationCode();
+      await prisma.user.update({
+        where: { id: user.id },
+        data: {
+          emailVerificationCodeHash: hashVerificationCode(code),
+          emailVerificationExpiresAt: new Date(Date.now() + CODE_TTL_MS),
+          emailVerificationSentAt: new Date(),
+          emailVerificationAttempts: 0,
+        },
+      });
+      await emailService.sendVerificationCode({ to: user.email, username: user.username, code });
+    }
+
+    return res.json({
+      success: true,
+      message: 'If that email exists, a new code is on its way.',
+    });
   } catch (error) {
     next(error);
   }
@@ -286,8 +525,25 @@ router.get('/google/callback',
   passport.authenticate('google', { failureRedirect: '/login' }),
   async (req, res, next) => {
     try {
+      // Google has already verified the address.
+      await prisma.user.update({
+        where: { id: req.user.id },
+        data: { emailVerified: true },
+      });
+
+      const meta = clientMeta(req);
+      const session = await createSession({
+        userId: req.user.id,
+        deviceId: 'google-oauth',
+        deviceName: 'Google sign-in',
+        platform: 'web',
+        ip: meta.ip,
+        userAgent: meta.userAgent,
+      });
+      await revokeOtherSessions(req.user.id, session.id);
+
       await updateUserLocation(req, req.user.id, prisma);
-      sendTokenResponse(req.user, 200, res);
+      sendTokenResponse(req.user, 200, res, session.id);
     } catch (error) {
       next(error);
     }
@@ -336,9 +592,25 @@ router.post('/refresh', async (req, res, next) => {
       });
     }
 
-    const newToken = generateToken(user.id);
+    const session = await prisma.session.findUnique({
+      where: { id: typeof decoded.sid === 'string' ? decoded.sid : '__none__' },
+      select: { id: true, userId: true, revokedAt: true, expiresAt: true },
+    });
+    if (!session || session.userId !== user.id || session.revokedAt || session.expiresAt < new Date()) {
+      return res.status(401).json({
+        success: false,
+        message: 'Session ended. Please sign in again.',
+        code: 'SESSION_REVOKED',
+      });
+    }
+
+    const newToken = generateToken(user.id, session.id);
     // Rotate the refresh token on every use so a leaked token has a short life.
-    const newRefreshToken = generateRefreshToken(user.id, user.tokenVersion ?? 0);
+    const newRefreshToken = generateRefreshToken(user.id, user.tokenVersion ?? 0, session.id);
+    await prisma.session.update({
+      where: { id: session.id },
+      data: { lastSeenAt: new Date() },
+    }).catch(() => {});
     res.json({
       success: true,
       token: newToken,
@@ -440,12 +712,17 @@ router.put('/profile', protect, validate(updateProfileSchema), async (req, res, 
 // @route   POST /api/auth/logout
 // @desc    Logout user
 // @access  Private
-router.post('/logout', protect, (req, res) => {
-  logger.info('User logged out');
-  res.json({
-    success: true,
-    message: 'Logged out successfully'
-  });
+router.post('/logout', protect, async (req, res, next) => {
+  try {
+    await revokeSession(req.sessionId, req.user.id);
+    logger.info('User logged out');
+    res.json({
+      success: true,
+      message: 'Logged out successfully'
+    });
+  } catch (error) {
+    next(error);
+  }
 });
 
 // @route   DELETE /api/auth/account

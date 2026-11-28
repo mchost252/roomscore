@@ -26,6 +26,11 @@ model User {
   email                 String    @unique
   password              String?
   tokenVersion          Int       @default(0) // Bumped to revoke every issued refresh token
+  emailVerified         Boolean   @default(false)
+  emailVerificationCodeHash  String?
+  emailVerificationExpiresAt DateTime?
+  emailVerificationSentAt    DateTime?
+  emailVerificationAttempts  Int      @default(0)
   displayName           String?
   displayNameNormalized String?
   username              String    @unique
@@ -67,6 +72,7 @@ model User {
   uploadedMedia          MediaFile[]         @relation("MediaFileUploader")
   notifications         Notification[]
   pushDevices           PushDevice[]
+  sessions              Session[]
   sentDirectMessages    DirectMessage[]     @relation("DirectMessageFrom")
   receivedDirectMessages DirectMessage[]    @relation("DirectMessageTo")
   personalTasks         PersonalTask[]
@@ -590,6 +596,29 @@ model PushDevice {
 
   @@index([userId, enabled])
   @@index([lastSeenAt])
+}
+
+// ==================== SESSION ====================
+// One active device per account. The JWT carries `sid`; `protect` rejects a
+// request whose session is missing, revoked or expired. Logging in on another
+// device revokes the previous session so only the newest device stays online.
+model Session {
+  id          String    @id @default(cuid())
+  userId      String
+  deviceId    String
+  deviceName  String?
+  platform    String?
+  ip          String?
+  userAgent   String?
+  createdAt   DateTime  @default(now())
+  lastSeenAt  DateTime  @default(now())
+  expiresAt   DateTime
+  revokedAt   DateTime?
+
+  user        User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, revokedAt])
+  @@index([deviceId])
 }
 
 // ==================== DIRECT MESSAGE ====================

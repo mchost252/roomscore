@@ -1,18 +1,22 @@
 const jwt = require('jsonwebtoken');
 
 // Generate JWT token
-exports.generateToken = (userId) => {
+exports.generateToken = (userId, sessionId) => {
+  const payload = { id: userId };
+  if (sessionId) payload.sid = sessionId;
   return jwt.sign(
-    { id: userId },
+    payload,
     process.env.JWT_SECRET,
     { expiresIn: process.env.JWT_EXPIRES_IN || '1h' }
   );
 };
 
 // Generate refresh token
-exports.generateRefreshToken = (userId, tokenVersion = 0) => {
+exports.generateRefreshToken = (userId, tokenVersion = 0, sessionId) => {
+  const payload = { id: userId, ver: tokenVersion };
+  if (sessionId) payload.sid = sessionId;
   return jwt.sign(
-    { id: userId, ver: tokenVersion },
+    payload,
     process.env.JWT_REFRESH_SECRET,
     { expiresIn: process.env.JWT_REFRESH_EXPIRES_IN || '7d' }
   );
@@ -31,6 +35,7 @@ exports.verifyRefreshToken = (token) => {
 const toPublicProfile = (user) => ({
   id: user.id,
   email: user.email,
+  emailVerified: user.emailVerified ?? true,
   username: user.username,
   avatar: user.avatar,
   coverImage: user.coverImage || null,
@@ -45,14 +50,15 @@ const toPublicProfile = (user) => ({
 });
 
 // Send token response
-exports.sendTokenResponse = (user, statusCode, res) => {
-  const token = exports.generateToken(user.id);
-  const refreshToken = exports.generateRefreshToken(user.id, user.tokenVersion ?? 0);
+exports.sendTokenResponse = (user, statusCode, res, sessionId) => {
+  const token = exports.generateToken(user.id, sessionId);
+  const refreshToken = exports.generateRefreshToken(user.id, user.tokenVersion ?? 0, sessionId);
 
   res.status(statusCode).json({
     success: true,
     token,
     refreshToken,
+    ...(sessionId ? { sessionId } : {}),
     user: toPublicProfile(user)
   });
 };

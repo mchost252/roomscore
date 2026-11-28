@@ -12,6 +12,7 @@ import {
   ActivityIndicator, 
   Dimensions,
   Keyboard,
+  Alert,
 } from 'react-native';
 import { useRouter } from 'expo-router';
 import { LinearGradient } from 'expo-linear-gradient';
@@ -158,9 +159,33 @@ export default function LoginScreen() {
       const result = await login(email.trim(), password, rememberMe);
       if (result.success) {
         triggerSuccess();
-        setTimeout(() => {
-          router.replace('/(home)');
-        }, 800);
+      } else if (result.code === 'SESSION_CONFLICT') {
+        const device = result.session?.deviceName || 'another device';
+        Alert.alert(
+          'Already signed in',
+          `This account is active on ${device}. Log that device out and continue here?`,
+          [
+            { text: 'Cancel', style: 'cancel', onPress: () => { authHaptics.error(); triggerShake(); } },
+            {
+              text: 'Log out other device',
+              style: 'destructive',
+              onPress: async () => {
+                setLoading(true);
+                const forced = await login(email.trim(), password, rememberMe, true);
+                setLoading(false);
+                if (forced.success) {
+                  triggerSuccess();
+                } else {
+                  setErrors({ general: forced.message || 'Login failed' });
+                  authHaptics.error();
+                  triggerShake();
+                }
+              },
+            },
+          ],
+        );
+      } else if (result.code === 'EMAIL_NOT_VERIFIED') {
+        router.push({ pathname: '/(auth)/verify-email', params: { email: result.email || email.trim() } });
       } else {
         setErrors({ general: result.message || 'Login failed' });
         authHaptics.error();

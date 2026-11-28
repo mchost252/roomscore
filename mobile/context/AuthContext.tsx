@@ -2,14 +2,20 @@ import React, { createContext, useState, useContext, useEffect, useRef, ReactNod
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import axios from 'axios';
 import api, {
+  activateAuthSession,
   clearOfflineQueue,
   invalidateAuthSession,
   refreshAccessToken,
+  subscribeAccessToken,
   subscribeNetworkStatus,
+  subscribeSessionExpired,
+  suspendAuthenticatedRequests,
 } from '../services/api';
 import { secureStorage, storage } from '../services/storage';
 import { TOKEN_KEY, REFRESH_TOKEN_KEY, REMEMBER_ME_KEY, API_BASE_URL } from '../constants/config';
+import { Platform } from 'react-native';
 import { User, AuthResponse } from '../types';
+import { getDeviceId, getDeviceName } from '../src/utils/deviceIdentity';
 import syncEngine from '../services/syncEngine';
 import messageService from '../services/messageService';
 import sqliteService from '../services/sqliteService';
@@ -20,14 +26,29 @@ import taskCompletionHistory from '../services/taskCompletionHistory';
 import roomActivityService from '../services/roomActivityService';
 import personalContextService from '../services/personalContextService';
 import trophyService from '../services/trophyService';
+import { clearPendingMediaQueue } from '../services/pendingMediaQueue';
+import { clearChatMemoryCache } from '../services/chatMemoryCache';
+
+export interface AuthActionResult {
+  success: boolean;
+  message?: string;
+  code?: string;
+  email?: string;
+  emailSent?: boolean;
+  requiresVerification?: boolean;
+  session?: { deviceName?: string | null; platform?: string | null; lastSeenAt?: string | null };
+}
 
 interface AuthContextType {
   user: User | null;
   loading: boolean;
   // `rememberMe` false means the session ends when the app closes.
-  login: (email: string, password: string, rememberMe?: boolean) => Promise<{ success: boolean; message?: string }>;
-  signup: (name: string, email: string, password: string) => Promise<{ success: boolean; message?: string }>;
-  register: (email: string, password: string, username: string) => Promise<{ success: boolean; message?: string }>;
+  // `force` logs out any other active device before signing in.
+  login: (email: string, password: string, rememberMe?: boolean, force?: boolean) => Promise<AuthActionResult>;
+  signup: (name: string, email: string, password: string, username: string, inviterUsername?: string) => Promise<AuthActionResult>;
+  register: (email: string, password: string, username: string, displayName?: string, inviterUsername?: string) => Promise<AuthActionResult>;
+  verifyEmail: (email: string, code: string) => Promise<AuthActionResult>;
+  resendVerification: (email: string) => Promise<AuthActionResult>;
   logout: () => Promise<void>;
   updateProfile: (updates: Partial<User>) => Promise<{ success: boolean; user?: User; message?: string }>;
   loadUser: (force?: boolean) => Promise<void>;
@@ -55,6 +76,8 @@ export const AuthProvider: React.FC<AuthProviderProps> = ({ children }) => {
   const notificationCountsUnsubscribeRef = useRef<(() => void) | null>(null);
   const sessionEpochRef = useRef(0);
   const userRef = useRef<User | null>(null);
+  const logoutRef = useRef<() => Promise<void>>(async () => {});
+  const loggingOutRef = useRef(false);
   const LOAD_USER_COOLDOWN = 30000;
 
   // Helper: safely initialize all messaging services
@@ -89,9 +112,13 @@ export const AuthProvider: React.FC<AuthProviderProps> = ({ children }) => {
     if (!isCurrent()) return;
     
     // Auto-register push token on login/init
-    notificationService.registerNativeDevice().catch(err => {
-      console.warn('[Auth] Auto push token registration failed:', err);
-    });
+    notificationService.registerNativeDevice()
+      .then(registered => {
+        if (!registered) console.warn('[Auth] Native push token registration did not complete.');
+      })
+      .catch(err => {
+        console.warn('[Auth] Auto push token registration failed:', err);
+      });
 
     notificationCountsUnsubscribeRef.current?.();
     notificationCountsUnsubscribeRef.current = syncEngine.on('notification:counts', (counts) => {
@@ -108,6 +135,21 @@ export const AuthProvider: React.FC<AuthProviderProps> = ({ children }) => {
   useEffect(() => {
     userRef.current = user;
   }, [user]);
+
+  useEffect(() => subscribeAccessToken(token => {
+    const activeUser = userRef.current;
+    if (!activeUser) return;
+    void syncEngine.initialize(activeUser.id.toString(), token).catch(error => {
+      console.warn('[Auth] Could not re-authenticate realtime sync after token refresh:', error);
+    });
+  }), []);
+
+  useEffect(() => subscribeSessionExpired(() => {
+    // The API layer latches this event, so every mounted query can fail without
+    // multiplying cleanup or navigation. AuthRedirect handles the single route
+    // change after logout clears the user.
+    void logoutRef.current();
+  }), []);
 
   useEffect(() => subscribeNetworkStatus(async (offline) => {
     if (offline) return;
@@ -155,6 +197,7 @@ export const AuthProvider: React.FC<AuthProviderProps> = ({ children }) => {
         }
       }
       if (token && epoch === sessionEpochRef.current) {
+        activateAuthSession();
         const cachedUser = await storage.getJSON('cached_user');
         if (cachedUser && epoch === sessionEpochRef.current) {
           userRef.current = cachedUser;
@@ -192,7 +235,8 @@ export const AuthProvider: React.FC<AuthProviderProps> = ({ children }) => {
   const prepareNewSession = async () => {
     sessionEpochRef.current += 1;
     invalidateAuthSession();
-    await clearOfflineQueue();
+    clearChatMemoryCache();
+    await Promise.all([clearOfflineQueue(), clearPendingMediaQueue()]);
     syncEngine.disconnect(true);
     await trophyService.clearCache().catch(error => {
       console.warn('[Auth] Failed to clear trophy cache before account change:', error);
@@ -203,9 +247,11 @@ export const AuthProvider: React.FC<AuthProviderProps> = ({ children }) => {
     try {
       const keys = await AsyncStorage.getAllKeys();
       const privateKeys = keys.filter(key =>
-        key.startsWith('krios_activity_') ||
-        key.startsWith('@krios:aiNote:') ||
-        key.startsWith('@krios:aiMilestones:'),
+         key.startsWith('krios_activity_') ||
+         key.startsWith('@krios:aiNote:') ||
+         key.startsWith('@krios:aiMilestones:') ||
+         key === 'krios_notifications_cache' ||
+         key.startsWith('krios_notifications_cache:'),
       );
       if (privateKeys.length > 0) await AsyncStorage.multiRemove(privateKeys);
     } catch (error) {
@@ -256,23 +302,42 @@ export const AuthProvider: React.FC<AuthProviderProps> = ({ children }) => {
   };
 
   // Register
-  const register = async (email: string, password: string, username: string) => {
+  const register = async (
+    email: string,
+    password: string,
+    username: string,
+    displayName = username,
+    inviterUsername?: string,
+  ) => {
     try {
       const timezone = getUserTimezone();
       
-      const response = await axios.post<AuthResponse>(`${API_BASE_URL}/api/auth/register`, {
+      const response = await axios.post(`${API_BASE_URL}/api/auth/register`, {
         email,
         password,
         username,
+        displayName,
+        inviterUsername,
         timezone,
       });
-      
+
+      if (response.data?.requiresVerification) {
+        console.log('[Auth] Registration pending email verification');
+        return {
+          success: true,
+          requiresVerification: true,
+          email: response.data.email || email,
+          emailSent: response.data.emailSent,
+        };
+      }
+
       const { token, refreshToken, user: newUser } = response.data;
       await prepareNewSession();
       await taskService.setOwner(newUser.id);
 
       await secureStorage.setItem(TOKEN_KEY, token);
       await secureStorage.setItem(REFRESH_TOKEN_KEY, refreshToken);
+      activateAuthSession();
       // Cache user for next instant load
       await storage.setJSON('cached_user', newUser);
 
@@ -306,14 +371,18 @@ export const AuthProvider: React.FC<AuthProviderProps> = ({ children }) => {
   };
 
   // Login
-  const login = async (email: string, password: string, rememberMe = true) => {
+  const login = async (email: string, password: string, rememberMe = true, force = false) => {
     try {
       const timezone = getUserTimezone();
-      
+
       const response = await axios.post<AuthResponse>(`${API_BASE_URL}/api/auth/login`, {
         email,
         password,
         timezone,
+        deviceId: await getDeviceId(),
+        deviceName: getDeviceName(),
+        platform: Platform.OS,
+        force,
       }, {
         timeout: 20000,
       });
@@ -324,6 +393,7 @@ export const AuthProvider: React.FC<AuthProviderProps> = ({ children }) => {
 
       await secureStorage.setItem(TOKEN_KEY, token);
       await secureStorage.setItem(REFRESH_TOKEN_KEY, refreshToken);
+      activateAuthSession();
       // Written with the tokens so a cold start reads the flag first.
       await secureStorage.setItem(REMEMBER_ME_KEY, rememberMe ? 'true' : 'false');
       // Cache user for next instant load
@@ -340,6 +410,24 @@ export const AuthProvider: React.FC<AuthProviderProps> = ({ children }) => {
     } catch (error: any) {
       console.error('[Auth] Login failed:', error.response?.data || error.message);
       
+      if (error.response?.data?.code === 'SESSION_CONFLICT') {
+        return {
+          success: false,
+          code: 'SESSION_CONFLICT',
+          message: error.response.data.message || 'This account is already signed in on another device.',
+          session: error.response.data.session,
+        };
+      }
+
+      if (error.response?.data?.code === 'EMAIL_NOT_VERIFIED') {
+        return {
+          success: false,
+          code: 'EMAIL_NOT_VERIFIED',
+          email: error.response.data.email || email,
+          message: error.response.data.message || 'Verify your email to continue.',
+        };
+      }
+
       let errorMessage = 'Login failed';
       
       if (error.code === 'ECONNABORTED' || error.message?.includes('timeout')) {
@@ -362,11 +450,91 @@ export const AuthProvider: React.FC<AuthProviderProps> = ({ children }) => {
     }
   };
 
+  // Verify email (completes signup and signs the user in)
+  const verifyEmail = async (email: string, code: string) => {
+    try {
+      const response = await axios.post(`${API_BASE_URL}/api/auth/verify-email`, {
+        email,
+        code,
+        deviceId: await getDeviceId(),
+        deviceName: getDeviceName(),
+        platform: Platform.OS,
+      }, {
+        timeout: 20000,
+      });
+
+      if (response.data?.alreadyVerified) {
+        return {
+          success: false,
+          code: 'ALREADY_VERIFIED',
+          message: response.data.message || 'This email is already verified. Please sign in.',
+        };
+      }
+
+      const { token, refreshToken, user: newUser } = response.data;
+      await prepareNewSession();
+      await taskService.setOwner(newUser.id);
+
+      await secureStorage.setItem(TOKEN_KEY, token);
+      await secureStorage.setItem(REFRESH_TOKEN_KEY, refreshToken);
+      activateAuthSession();
+      await secureStorage.setItem(REMEMBER_ME_KEY, 'true');
+      await storage.setJSON('cached_user', newUser);
+
+      userRef.current = newUser;
+      setUser(newUser);
+
+      await initializeMessagingServices(newUser.id, token);
+
+      try {
+        const pendingInviteCode = await AsyncStorage.getItem('@krios:pending-invite-code');
+        if (pendingInviteCode) {
+          const inviteResult = await messageService.acceptInviteLink(pendingInviteCode);
+          if (!inviteResult.success) {
+            console.warn('[Auth] Could not accept pending invite:', inviteResult.error);
+          }
+          await AsyncStorage.removeItem('@krios:pending-invite-code');
+        }
+      } catch (inviteError) {
+        console.warn('[Auth] Could not process pending invite code:', inviteError);
+      }
+
+      console.log('[Auth] Email verified and signed in');
+      return { success: true };
+    } catch (error: any) {
+      console.error('[Auth] Email verification failed:', error.response?.data || error.message);
+      return {
+        success: false,
+        code: error.response?.data?.code,
+        message: error.response?.data?.message || 'Could not verify that code. Please try again.',
+      };
+    }
+  };
+
+  // Resend the verification code
+  const resendVerification = async (email: string) => {
+    try {
+      await axios.post(`${API_BASE_URL}/api/auth/resend-verification`, { email }, { timeout: 20000 });
+      return { success: true };
+    } catch (error: any) {
+      return {
+        success: false,
+        code: error.response?.data?.code,
+        message: error.response?.data?.message || 'Could not send a new code. Please try again.',
+      };
+    }
+  };
+
   // Logout
   const logout = async () => {
+    if (loggingOutRef.current) return;
+    loggingOutRef.current = true;
+    suspendAuthenticatedRequests();
+    try {
     sessionEpochRef.current += 1;
     invalidateAuthSession();
     const token = await secureStorage.getItem(TOKEN_KEY).catch(() => null);
+    const loggingOutUserId = userRef.current?.id ? String(userRef.current.id) : undefined;
 
     userRef.current = null;
     setUser(null);
@@ -377,6 +545,7 @@ export const AuthProvider: React.FC<AuthProviderProps> = ({ children }) => {
     syncEngine.disconnect(true);
     trophyService.disconnectSocket();
     messageService.disconnect();
+    clearChatMemoryCache();
     roomStorage.remove('rooms_list_cache');
     roomStorage.remove('public_rooms_list_cache');
     roomStorage.remove('rooms_list_ts');
@@ -401,6 +570,7 @@ export const AuthProvider: React.FC<AuthProviderProps> = ({ children }) => {
     });
     const localCleanup = Promise.all([
       clearOfflineQueue(),
+      clearPendingMediaQueue(loggingOutUserId),
       secureStorage.removeItem(TOKEN_KEY),
       secureStorage.removeItem(REFRESH_TOKEN_KEY),
       secureStorage.removeItem(REMEMBER_ME_KEY),
@@ -418,7 +588,11 @@ export const AuthProvider: React.FC<AuthProviderProps> = ({ children }) => {
     ]);
 
     await Promise.all([logoutRequest, pushCleanup, localCleanup]);
+    } finally {
+      loggingOutRef.current = false;
+    }
   };
+  logoutRef.current = logout;
 
   // Update profile
   const updateProfile = async (updates: Partial<User>) => {
@@ -436,8 +610,14 @@ export const AuthProvider: React.FC<AuthProviderProps> = ({ children }) => {
   };
 
   // Signup (alias for register with different parameter order)
-  const signup = async (name: string, email: string, password: string) => {
-    return register(email, password, name);
+  const signup = async (
+    name: string,
+    email: string,
+    password: string,
+    username: string,
+    inviterUsername?: string,
+  ) => {
+    return register(email, password, username, name, inviterUsername);
   };
 
   const value: AuthContextType = {
@@ -446,6 +626,8 @@ export const AuthProvider: React.FC<AuthProviderProps> = ({ children }) => {
     login,
     signup,
     register,
+    verifyEmail,
+    resendVerification,
     logout,
     updateProfile,
     loadUser,

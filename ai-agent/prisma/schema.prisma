@@ -1,12 +1,11 @@
-// Prisma Schema for Krios (LOCAL - SQLITE)
+// Prisma Schema for Krios AI Agent (Postgres / Supabase)
 
 generator client {
   provider = "prisma-client-js"
 }
 
-// === SQLite (Local Development) ===
 datasource db {
-  provider = "sqlite"  
+  provider = "postgresql"
   url      = env("DATABASE_URL")
 }
 

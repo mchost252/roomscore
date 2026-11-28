@@ -70,7 +70,23 @@ exports.registerSchema = Joi.object({
 exports.loginSchema = Joi.object({
   email: Joi.string().email().required(),
   password: Joi.string().required(),
-  timezone: Joi.string().allow('', null) // Auto-detected from browser
+  timezone: Joi.string().allow('', null), // Auto-detected from browser
+  deviceId: Joi.string().trim().max(200).allow('', null),
+  deviceName: Joi.string().trim().max(120).allow('', null),
+  platform: Joi.string().trim().max(40).allow('', null),
+  force: Joi.boolean().default(false),
+});
+
+exports.verifyEmailSchema = Joi.object({
+  email: Joi.string().email().required(),
+  code: Joi.string().pattern(/^\d{6}$/).required(),
+  deviceId: Joi.string().trim().max(200).allow('', null),
+  deviceName: Joi.string().trim().max(120).allow('', null),
+  platform: Joi.string().trim().max(40).allow('', null),
+});
+
+exports.resendVerificationSchema = Joi.object({
+  email: Joi.string().email().required(),
 });
 
 exports.updateProfileSchema = Joi.object({
