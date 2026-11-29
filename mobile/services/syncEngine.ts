@@ -1,6 +1,7 @@
 ﻿import { io, Socket } from 'socket.io-client';
 import NetInfo from '@react-native-community/netinfo';
 import AsyncStorage from '@react-native-async-storage/async-storage';
+import { AppState, AppStateStatus } from 'react-native';
 import realtimeEvents from './realtimeEvents';
 
 /**
@@ -31,6 +32,8 @@ class SyncEngine {
   private isOnline = true;
   private syncQueue: SyncQueueItem[] = [];
   private reconnectAttempts = 0;
+  private reconnectScheduled = false;
+  private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private maxReconnectAttempts = 10;
   private eventHandlers: Map<string, SyncEventHandler[]> = new Map();
   private userId: string | null = null;
@@ -39,6 +42,8 @@ class SyncEngine {
   private subscribedUserStatusIds = new Set<string>();
   private pendingRealtimeEmits: Array<{ event: string; data: any }> = [];
   private networkUnsubscribe: (() => void) | null = null;
+  private appStateSubscription: { remove: () => void } | null = null;
+  private appState: AppStateStatus = AppState.currentState;
 
   /**
    * Initialize sync engine
@@ -47,7 +52,8 @@ class SyncEngine {
     // The API client can refresh an expired access token while restoring a
     // cached session. Recreate the socket when its auth token changes so the
     // app does not require a manual relogin to resume realtime sync.
-    if (this.socket && this.token && this.token !== token) {
+    if (this.socket && (this.token !== token || this.userId !== userId)) {
+      this.clearReconnectTimer();
       this.socket.disconnect();
       this.socket = null;
     }
@@ -61,6 +67,9 @@ class SyncEngine {
     // Keep exactly one NetInfo subscription for the app lifetime. Reinitializing
     // after token refresh must not multiply reconnect attempts and queue flushes.
     this.setupNetworkMonitoring();
+    if (!this.appStateSubscription) {
+      this.appStateSubscription = AppState.addEventListener('change', this.handleAppStateChange);
+    }
 
     // Connect to WebSocket
     this.connect();
@@ -72,7 +81,12 @@ class SyncEngine {
    * Connect to WebSocket server
    */
   private connect(): void {
-    if (this.socket?.connected) return;
+    if (!this.userId || !this.token || this.socket?.connected) return;
+
+    if (this.socket) {
+      this.socket.connect();
+      return;
+    }
 
     // Use configured socket URL (falls back to Railway in production)
     const { SOCKET_URL } = require('../constants/config');
@@ -82,16 +96,17 @@ class SyncEngine {
       auth: { token: this.token },
       transports: ['websocket', 'polling'],
       upgrade: true,
-      reconnection: true,
-      reconnectionAttempts: Infinity,
-      reconnectionDelay: 1000,
-      reconnectionDelayMax: 10000,
-      timeout: 30000, // 30 seconds for Railway/Neon cold starts
+      // Disable socket.io's built-in reconnection — we manage reconnection
+      // ourselves in scheduleReconnect() with exponential backoff so the
+      // client doesn't hammer a down server forever (and force a relogin).
+      reconnection: false,
+      timeout: 30000, // 30 seconds for cold starts
     });
 
     // Connection events
     this.socket.on('connect', () => {
-      console.log('ðŸ”Œ WebSocket connected');
+      console.log('🔌 WebSocket connected');
+      this.clearReconnectTimer();
       this.reconnectAttempts = 0;
       this.handleEvent('socket:connected', undefined);
       // Request fresh online list (helps after reconnects)
@@ -102,16 +117,30 @@ class SyncEngine {
       this.subscribedUserStatusIds.forEach((userId) => {
         try { this.socket?.emit('dm:subscribe', userId); } catch {}
       });
-      const pending = this.pendingRealtimeEmits.splice(0);
-      pending.forEach(({ event, data }) => {
-        try { this.socket?.emit(event, data); } catch {}
-      });
-      this.processSyncQueue(); // Sync any offline changes
+    const pending = this.pendingRealtimeEmits.splice(0);
+    pending.forEach(({ event, data }) => {
+      try { this.socket?.emit(event, data); } catch {}
     });
+    this.processSyncQueue(); // Sync any offline changes
+
+    if (this.appState === 'active') {
+      this.startHeartbeat();
+    } else {
+      this.socket?.emit('presence:away');
+    }
+  });
 
     this.socket.on('disconnect', (reason) => {
       console.log('ðŸ”Œ WebSocket disconnected:', reason);
+      this.stopHeartbeat();
       this.handleEvent('socket:disconnected', { reason });
+      this.handleEvent('sync:error', { message: 'Connection lost during synchronization' });
+      // Only auto-reconnect on involuntary disconnects (server restart,
+      // network drop, transport close). Manual disconnects (logout, close)
+      // are handled elsewhere and should not reschedule.
+      if (reason !== 'io client disconnect' && this.userId && this.token) {
+        this.scheduleReconnect();
+      }
     });
 
     this.socket.on('connect_error', (error) => {
@@ -130,33 +159,57 @@ class SyncEngine {
   }
 
   /**
-   * Schedule reconnection only when internet is available
+   * Schedule reconnection only when internet is available.
+   * Uses exponential backoff and never gives up entirely — when the server
+   * comes back online the next backoff tick will reconnect. This avoids the
+   * endless reconnect loop that forced users to relogin.
+   *
+   * Event-driven: socket.io's 'connect' event clears reconnectScheduled and
+   * resets attempts; 'disconnect'/'connect_error' trigger the next backoff.
+   * We never poll `socket.connected` with setTimeout — that was the race
+   * condition that caused rapid-fire reconnection attempts.
    */
   private scheduleReconnect(): void {
-    if (this.reconnectAttempts > 0) return; // Already scheduled
-    
-    this.reconnectAttempts = 1;
-    let attempts = 0;
-    const maxAttempts = 12; // Stop trying after 1 minute
-    
-    // Use setInterval to check connection periodically (works on web & mobile)
-    const checkInterval = setInterval(async () => {
-      attempts++;
-      
-      if (!this.socket?.connected && attempts < maxAttempts) {
-        const netState = await NetInfo.fetch();
-        if (netState.isConnected) {
-          console.log('ðŸŒ Internet available, reconnecting...');
-          clearInterval(checkInterval);
-          this.reconnectAttempts = 0;
-          this.connect();
-        }
-      } else if (attempts >= maxAttempts) {
-        // Stop trying after 1 minute
-        clearInterval(checkInterval);
-        console.log('â° Stopped reconnect attempts');
+    if (this.reconnectTimer || !this.socket || !this.userId || !this.token) return;
+
+    this.reconnectScheduled = true;
+    this.reconnectAttempts += 1;
+
+    // Exponential backoff: 1s, 2s, 4s, 8s, 16s, 30s, then 30s forever.
+    const baseDelays = [1000, 2000, 4000, 8000, 16000];
+    const delayMs = this.reconnectAttempts <= baseDelays.length
+      ? baseDelays[this.reconnectAttempts - 1]
+      : 30000;
+
+    const scheduledSocket = this.socket;
+    this.reconnectTimer = setTimeout(async () => {
+      this.reconnectTimer = null;
+      this.reconnectScheduled = false;
+
+      // Ignore callbacks left behind by logout, account changes, or a newer socket.
+      if (!this.userId || !this.token || this.socket !== scheduledSocket || scheduledSocket.connected) return;
+
+      const netState = await NetInfo.fetch();
+      if (!this.userId || !this.token || this.socket !== scheduledSocket) return;
+      if (!netState?.isConnected) {
+        // No internet yet — retry after backoff
+        this.scheduleReconnect();
+        return;
       }
-    }, 5000); // Check every 5 seconds
+
+      // Internet available — try to connect. socket.io's 'connect' handler
+      // (see connect()) clears reconnectScheduled and resets attempts on success.
+      console.log('[SyncEngine] Internet available, reconnecting (attempt', this.reconnectAttempts, ')');
+      this.connect();
+    }, delayMs);
+  }
+
+  private clearReconnectTimer(): void {
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    this.reconnectScheduled = false;
   }
 
   /**
@@ -170,9 +223,14 @@ class SyncEngine {
     this.socket.on('chat:read', (data) => this.handleEvent('chat:read', data));
     this.socket.on('chat:deleted', (data) => this.handleEvent('chat:deleted', data));
     this.socket.on('chat:reaction', (data) => this.handleEvent('chat:reaction', data));
+    this.socket.on('chat:presence', (data) => this.handleEvent('chat:presence', data));
+    this.socket.on('chat:typing', (data) => this.handleEvent('chat:typing', data));
+    this.socket.on('chat:delivered', (data) => this.handleEvent('chat:delivered', data));
     this.socket.on('room:chat:reaction', (data) => this.handleEvent('room:chat:reaction', data));
+    this.socket.on('room:online_count', (data) => this.handleEvent('room:online_count', data));
     this.socket.on('room:created', (data) => this.handleEvent('room:created', data));
     this.socket.on('room:updated', (data) => this.handleEvent('room:updated', data));
+    this.socket.on('room:settingsUpdated', (data) => this.handleEvent('room:settingsUpdated', data));
     this.socket.on('room:chatLockChanged', (data) => this.handleEvent('room:chatLockChanged', data));
     this.socket.on('room:deleted', (data) => this.handleEvent('room:deleted', data));
     this.socket.on('room:expired', (data) => this.handleEvent('room:expired', data));
@@ -210,6 +268,9 @@ class SyncEngine {
     this.socket.on('radar:created', (data) => this.handleEvent('radar:created', data));
     this.socket.on('radar:updated', (data) => this.handleEvent('radar:updated', data));
     
+    // Auth session lifecycle
+    this.socket.on('session:revoked', (data) => this.handleEvent('session:revoked', data));
+
     // Thread events
     this.socket.on('thread:message', (data) => this.handleEvent('thread:message', data));
     this.socket.on('thread:node_created', (data) => this.handleEvent('thread:node_created', data));
@@ -224,10 +285,18 @@ class SyncEngine {
     // Direct Message events
     this.socket.on('new_direct_message', (data) => this.handleEvent('new_direct_message', data));
     this.socket.on('dm:typing', (data) => this.handleEvent('dm:typing', data));
+    this.socket.on('dm:recording', (data) => this.handleEvent('dm:recording', data));
+    this.socket.on('chat:recording', (data) => this.handleEvent('chat:recording', data));
     this.socket.on('dm:reaction', (data) => this.handleEvent('dm:reaction', data));
     this.socket.on('dm:message_deleted', (data) => this.handleEvent('dm:message_deleted', data));
     this.socket.on('dm:read', (data) => this.handleEvent('dm:read', data));
     this.socket.on('dm:delivered', (data) => this.handleEvent('dm:delivered', data));
+    this.socket.on('dm:scheduled_sent', (data) => this.handleEvent('dm:scheduled_sent', data));
+    this.socket.on('dm:scheduled_failed', (data) => this.handleEvent('dm:scheduled_failed', data));
+    this.socket.on('sync:delta', (data) => this.handleEvent('sync:delta', data));
+    this.socket.on('sync:error', (data) => this.handleEvent('sync:error', data));
+    this.socket.on('tag:pinned', (data) => this.handleEvent('tag:pinned', data));
+    this.socket.on('tag:unpinned', (data) => this.handleEvent('tag:unpinned', data));
     this.socket.on('notification:counts', (data) => this.handleEvent('notification:counts', data));
     this.socket.on('notification:new', (data) => this.handleEvent('notification:new', data));
     this.socket.on('notification:read', (data) => this.handleEvent('notification:read', data));
@@ -244,6 +313,7 @@ class SyncEngine {
     // Friend events
     this.socket.on('friend:request', (data) => this.handleEvent('friend:request', data));
     this.socket.on('friend:request_sent', (data) => this.handleEvent('friend:request_sent', data));
+    this.socket.on('friend:request_cancelled', (data) => this.handleEvent('friend:request_cancelled', data));
     this.socket.on('friend:accepted', (data) => this.handleEvent('friend:accepted', data));
     this.socket.on('friend:removed', (data) => this.handleEvent('friend:removed', data));
   }
@@ -411,11 +481,65 @@ class SyncEngine {
   }
 
   /**
+   * Heartbeat presence sender: pings server every 20s so the server's reaper
+   * does not mark the user offline while the app is active. Stops on disconnect.
+   */
+  private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+
+  private startHeartbeat(): void {
+    if (this.heartbeatTimer || this.appState !== 'active' || !this.socket?.connected) return;
+    // Send immediately, then every 20s
+    this.socket?.emit('ping');
+    this.heartbeatTimer = setInterval(() => {
+      if (this.socket?.connected) {
+        this.socket.emit('ping');
+      } else {
+        this.stopHeartbeat();
+      }
+    }, 20000);
+  }
+
+  private stopHeartbeat(): void {
+    if (this.heartbeatTimer) {
+      clearInterval(this.heartbeatTimer);
+      this.heartbeatTimer = null;
+    }
+  }
+
+  private handleAppStateChange = (nextState: AppStateStatus): void => {
+    const wasActive = this.appState === 'active';
+    this.appState = nextState;
+    if (nextState === 'active') {
+      if (this.socket?.connected) {
+        this.socket.emit('presence:active');
+        this.socket.emit('ping');
+        this.handleEvent('app:foreground', undefined);
+      } else {
+        this.connect();
+      }
+      this.startHeartbeat();
+      return;
+    }
+
+    if (wasActive && this.socket?.connected) {
+      this.socket.emit('presence:away');
+    }
+    this.stopHeartbeat();
+  };
+
+  /**
    * Disconnect (cleanup)
    */
   disconnect(clearQueue = false): void {
+    this.stopHeartbeat();
+    this.clearReconnectTimer();
     this.socket?.disconnect();
     this.socket = null;
+    this.userId = null;
+    this.token = null;
+    this.reconnectAttempts = 0;
+    this.appStateSubscription?.remove();
+    this.appStateSubscription = null;
     this.networkUnsubscribe?.();
     this.networkUnsubscribe = null;
     this.joinedRoomIds.clear();
@@ -446,6 +570,11 @@ class SyncEngine {
         this.pendingRealtimeEmits.push({ event, data });
       }
     }
+  }
+
+  /** Dispatch an already-confirmed server action to local subscribers immediately. */
+  emitLocal(event: string, data: any): void {
+    this.handleEvent(event, data);
   }
 
   joinRoom(roomId: string): void {

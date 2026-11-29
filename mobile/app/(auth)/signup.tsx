@@ -31,6 +31,8 @@ import {
   FootLink,
 } from '../../components/brand/EntryForm';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import api from '../../services/api';
+import messageService from '../../services/messageService';
 
 const { width: screenWidth } = Dimensions.get('window');
 
@@ -56,6 +58,10 @@ const getPasswordStrength = (password: string): { strength: number; label: strin
 export default function SignupScreen() {
    const insets = useSafeAreaInsets();
    const [name, setName] = useState('');
+   const [username, setUsername] = useState('');
+   const [usernameAvailability, setUsernameAvailability] = useState<'idle' | 'checking' | 'available' | 'taken' | 'invalid'>('idle');
+   const [inviterUsername, setInviterUsername] = useState('');
+   const [inviterAvailability, setInviterAvailability] = useState<'idle' | 'checking' | 'valid' | 'invalid'>('idle');
    const [email, setEmail] = useState('');
    const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
@@ -71,6 +77,77 @@ export default function SignupScreen() {
   
   const router = useRouter();
   const { signup } = useAuth();
+  const usernameCheckTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    const normalized = username.trim().toLowerCase();
+    if (!/^[a-z0-9_]{3,20}$/.test(normalized)) {
+      setUsernameAvailability(normalized ? 'invalid' : 'idle');
+      return () => { active = false; };
+    }
+    setUsernameAvailability('checking');
+    if (usernameCheckTimer.current) clearTimeout(usernameCheckTimer.current);
+    usernameCheckTimer.current = setTimeout(() => {
+      api.get('/users/username-availability', { params: { username: normalized } })
+        .then(response => {
+          if (active) {
+            setUsernameAvailability(response.data.valid && response.data.available ? 'available' : 'taken');
+          }
+        })
+        .catch(error => {
+          if (active) {
+            console.warn('[Signup] Username availability check failed:', error);
+            setUsernameAvailability('idle');
+          }
+        });
+    }, 400);
+    return () => {
+      active = false;
+      if (usernameCheckTimer.current) clearTimeout(usernameCheckTimer.current);
+    };
+  }, [username]);
+
+  useEffect(() => {
+    let active = true;
+    const normalized = inviterUsername.trim().replace(/^@/, '').toLowerCase();
+    if (!normalized) {
+      setInviterAvailability('idle');
+      return () => { active = false; };
+    }
+    if (!/^[a-z0-9_]{3,20}$/.test(normalized)) {
+      setInviterAvailability('invalid');
+      return () => { active = false; };
+    }
+    setInviterAvailability('checking');
+    const timer = setTimeout(() => {
+      api.get('/users/username-exists', { params: { username: normalized } })
+        .then(response => {
+          if (active) setInviterAvailability(response.data.valid && response.data.exists ? 'valid' : 'invalid');
+        })
+        .catch(error => {
+          console.warn('[Signup] Inviter lookup failed:', error);
+          if (active) setInviterAvailability('idle');
+        });
+    }, 300);
+    return () => {
+      active = false;
+      clearTimeout(timer);
+    };
+  }, [inviterUsername]);
+
+  useEffect(() => {
+    let active = true;
+    AsyncStorage.getItem('@krios:pending-inviter-username')
+      .then(saved => {
+        if (active && saved && !inviterUsername) {
+          setInviterUsername(saved);
+          setInviterAvailability('checking');
+        }
+      })
+      .catch(error => console.warn('[Signup] Could not restore inviter username:', error));
+    return () => { active = false; };
+  }, []);
   
   // Animation refs
   const fadeAnim = useRef(new Animated.Value(0)).current;
@@ -182,13 +259,58 @@ export default function SignupScreen() {
     Keyboard.dismiss();
     
     if (!validateForm()) return;
+    if (usernameAvailability !== 'available') {
+      setErrors({ username: usernameAvailability === 'taken'
+        ? 'Username is taken or reserved'
+        : 'Enter an available username (3-20 letters, numbers or underscores)' });
+      return;
+    }
 
     setLoading(true);
     authHaptics.buttonPress();
 
     try {
-      const result = await signup(name.trim(), email.trim(), password);
-      if (result.success) {
+      let verifiedInviter = inviterUsername.trim().replace(/^@/, '').toLowerCase();
+      if (verifiedInviter) {
+        try {
+          const response = await api.get('/users/username-exists', { params: { username: verifiedInviter } });
+          if (!response.data.valid || !response.data.exists || verifiedInviter === username.trim().toLowerCase()) {
+            setInviterAvailability('invalid');
+            setErrors(previous => ({ ...previous, inviterUsername: "We couldn't find that user. You can continue without an invite." }));
+            verifiedInviter = '';
+          } else {
+            setInviterAvailability('valid');
+          }
+        } catch (error) {
+          console.warn('[Signup] Could not verify inviter; continuing without one:', error);
+          setInviterAvailability('idle');
+          verifiedInviter = '';
+        }
+      }
+      const result = await signup(name.trim(), email.trim(), password, username.trim().toLowerCase(), verifiedInviter);
+      if (result.success && result.requiresVerification) {
+        triggerSuccess();
+        setTimeout(() => {
+          router.replace({ pathname: '/(auth)/verify-email', params: { email: result.email || email.trim() } });
+        }, 600);
+      } else if (result.success) {
+        try {
+          const pendingInviteCode = await AsyncStorage.getItem('@krios:pending-invite-code');
+          if (pendingInviteCode && !verifiedInviter) {
+            const inviteResult = await messageService.acceptInviteLink(pendingInviteCode);
+            if (!inviteResult.success) {
+              console.warn('[Signup] Could not accept pending invite:', inviteResult.error);
+            }
+          }
+        } catch (error) {
+          console.warn('[Signup] Could not process pending invite code:', error);
+        }
+        await AsyncStorage.removeItem('@krios:pending-inviter-username').catch(error => {
+          console.warn('[Signup] Could not clear pending inviter username:', error);
+        });
+        await AsyncStorage.removeItem('@krios:pending-invite-code').catch(error => {
+          console.warn('[Signup] Could not clear pending invite code:', error);
+        });
         triggerSuccess();
         setTimeout(() => {
           router.replace('/(home)');
@@ -310,6 +432,31 @@ export default function SignupScreen() {
                       <Ionicons name="close-circle" size={18} color="rgba(255,255,255,0.32)" />
                     </TouchableOpacity>
                   ) : undefined}
+                />
+
+                <Field
+                  value={username}
+                  onChangeText={(text) => {
+                    setUsername(text.toLowerCase().replace(/[^a-z0-9_]/g, ''));
+                    if (errors.username) setErrors(prev => ({ ...prev, username: '' }));
+                  }}
+                  placeholder="Username (3-20 characters)"
+                  icon="at-outline"
+                  autoCapitalize="none"
+                  error={errors.username || (usernameAvailability === 'available' ? 'Username available' : usernameAvailability === 'taken' ? 'Username taken or reserved' : usernameAvailability === 'invalid' ? 'Use 3-20 letters, numbers or underscores' : undefined)}
+                  returnKeyType="next"
+                />
+
+                <Field
+                  value={inviterUsername}
+                  onChangeText={(text) => {
+                    setInviterUsername(text.toLowerCase().replace(/^@/, '').replace(/[^a-z0-9_]/g, ''));
+                    if (errors.inviterUsername) setErrors(previous => ({ ...previous, inviterUsername: '' }));
+                  }}
+                  placeholder="Who invited you? (optional)"
+                  icon="person-add-outline"
+                  autoCapitalize="none"
+                  error={errors.inviterUsername || (inviterAvailability === 'invalid' ? "We couldn't find that user" : undefined)}
                 />
 
                 {/* Email */}
